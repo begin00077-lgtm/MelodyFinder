@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MelodyFinder</string>
+    <!-- 绿底按钮上的文字/图标颜色，与「搜索」按钮一致 -->
+    <color name="on_accent">#141619</color>
+
+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#141619</item>
+        <item name="android:colorPrimary">#C8F03C</item>
+        <item name="android:colorAccent">#C8F03C</item>
+        <item name="android:statusBarColor">#141619</item>
+        <item name="android:navigationBarColor">#0D0F12</item>
+        <item name="android:textColorPrimary">#FFFFFF</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:buttonStyle">@style/FlatButton</item>
+        <item name="android:borderlessButtonStyle">@style/FlatButton</item>
+        <item name="android:checkboxStyle">@style/FlatCheckBox</item>
+        <item name="android:colorControlHighlight">#33C8F03C</item>
+    </style>
+
+    <style name="FlatButton" parent="@android:style/Widget.Material.Button.Borderless">
+        <item name="android:background">@null</item>
+        <item name="android:textColor">#E9E9EE</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:minWidth">0dp</item>
+        <item name="android:minHeight">0dp</item>
+        <item name="android:stateListAnimator">@null</item>
+        <item name="android:insetLeft">0dp</item>
+        <item name="android:insetRight">0dp</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+    </style>
+
+    <style name="FlatCheckBox" parent="@android:style/Widget.Material.CompoundButton.CheckBox">
+        <item name="android:buttonTint">#C8F03C</item>
+    </style>
+</resources>
