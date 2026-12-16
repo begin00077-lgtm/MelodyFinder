@@ -115,48 +115,31 @@ $adb='F:\DeepSeekHarness\default-workspace\tools\platform-tools\adb.exe'
 | 反射设 `mThumbOffset` | 圆点卡死在左端不动 |
 | 轨道画顶部 + 手动 `setBounds` 上移 thumb | 上半圆被削掉 |
 | 外层 FrameLayout 设 `clipChildren=false` | 只对子 View 生效，圆点仍在 SeekBar 内被裁 |
+| 圆点缩到 4dp 与线条同粗 | 能贴顶，但圆点几乎看不见 |
 
-**最终方案：把圆点从 SeekBar 里彻底剥离，做成 FrameLayout 的最上层独立 View。**
+**最终方案：圆点脱离 SeekBar，做成 FrameLayout 最上层的独立 View。**
 
 ```xml
 <FrameLayout android:id="@+id/miniBar"
     android:clipChildren="false"
-    android:clipToPadding="false"
-    android:paddingTop="4dp">          <!-- 给圆点上半部分留空间 -->
+    android:clipToPadding="false">
 
-    <LinearLayout 64dp>...</LinearLayout>   <!-- 底层：封面/歌名/按钮 -->
+    <LinearLayout android:layout_height="64dp">...</LinearLayout>
 
     <SeekBar android:id="@+id/miniProgress"
         android:layout_height="20dp"
-        android:thumb="@null"                <!-- 关键：SeekBar 不再画圆点 -->
+        android:thumb="@null"
         android:background="@android:color/transparent"
         android:progressDrawable="@drawable/seekbar_mini_track" />
 
     <View android:id="@+id/miniProgressDot"
-        android:layout_width="12dp"
-        android:layout_height="12dp"
+        android:layout_width="12dp" android:layout_height="12dp"
         android:layout_gravity="start|top"
         android:background="@drawable/seekbar_mini_thumb" />
 </FrameLayout>
 ```
 
-代码里按进度定位：
-
-```kotlin
-private fun syncProgressDot(progress0to1000: Int) {
-    val w = miniProgress.width; if (w <= 0) return
-    val dotW = miniProgressDot.width
-    val p = progress0to1000.coerceIn(0, 1000) / 1000f
-    val travel = (w - miniProgress.paddingLeft - miniProgress.paddingRight - dotW)
-    miniProgressDot.x = miniProgress.paddingLeft + travel * p
-    miniProgressDot.y = 1.5f * dpi - dotW / 2f   // 圆心对齐顶部 3dp 线条
-}
-```
-
-**还有一个致命细节：根布局也必须 `clipChildren="false"`。**
-`miniBar` 设了不管用 —— 真正裁剪圆点的是 `miniBar` 的父容器（根 `LinearLayout`）。圆点 `y` 为负数会溢出到 `miniBar` 上边界之外，被根布局裁成一条缝，看起来就像"圆点没了"。
-
-`seekbar_mini_track.xml` 用 layer-list 把线条画在**控件顶部**：
+线条 drawable（`seekbar_mini_track.xml`）把线压在 SeekBar 的顶部 3dp：
 
 ```xml
 <item android:id="@android:id/background" android:top="0dp" android:bottom="17dp">
@@ -165,7 +148,61 @@ private fun syncProgressDot(progress0to1000: Int) {
     <clip><solid android:color="#C8F03C" /></clip>
 ```
 
+#### 四个必踩的坑（都实际踩过）
+
+**① 根布局也必须 `clipChildren="false"`**
+
+`miniBar` 设了不管用 —— 真正裁剪圆点的是 `miniBar` 的**父容器**。圆点 `y` 为负会溢出 `miniBar` 上边界，被根 `LinearLayout` 裁成一条缝，现象是"圆点只剩中间一条"。
+
+**② 只能用 `translationX/translationY`，不能赋 `x`/`y`**
+
+圆点 12dp、线条在 1.5dp 时，`y = 1.5 - 6 = -4.5dp`。负值会被 `FrameLayout.layout()` **钳回 0**，圆点就贴在顶部而不是对齐线条。`translation` 是绘制偏移，不受布局约束。
+
+**③ `width == 0` 时必须延迟重试**
+
+`restoreFromService()` 在 Service 绑定时调用，此时 `miniProgress.width` 还是 0。直接 `return` 会让圆点停在默认位置，**直到播放开始 ticker 再调用才纠正** —— 表现为"清后台重启后圆点位置不对，一播放又好了"。
+
+```kotlin
+if (w <= 0) {
+    if (!dotRetryScheduled) {
+        dotRetryScheduled = true
+        miniProgress.post { dotRetryScheduled = false; syncProgressDot(pendingDotProgress) }
+    }
+    return
+}
+```
+
+**④ 恢复播放状态时必须主动调一次 `syncProgressDot`**
+
+只恢复文字、不恢复进度和圆点，同样会停在最左端。
+
+#### 完整定位代码
+
+```kotlin
+private fun syncProgressDot(progress0to1000: Int) {
+    if (!this::miniProgressDot.isInitialized) return
+    pendingDotProgress = progress0to1000
+    val w = miniProgress.width
+    if (w <= 0) { /* 见坑③ */ return }
+
+    val dpi = resources.displayMetrics.density
+    val dotW = miniProgressDot.width
+    val dotH = miniProgressDot.height
+
+    val padL = miniProgress.paddingLeft
+    val p = progress0to1000.coerceIn(0, 1000) / 1000f
+    val travel = (w - padL - miniProgress.paddingRight - dotW).coerceAtLeast(0)
+    miniProgressDot.translationX = padL + travel * p
+
+    val lineCenterY = 1.5f * dpi          // 线条在 SeekBar 顶部 3dp 内
+    miniProgressDot.translationY = lineCenterY - dotH / 2f
+}
+```
+
 ### 8.2 其他
 
 - **PowerShell 里写 Kotlin/XML 不要用 `'''` 想表达多行字符串** —— PowerShell 没这个语法，会把 `'''` 原样写进文件，导致 Kotlin 语法错误、甚至把正常代码行误删。批量改文件请用 Python 或 `[IO.File]::WriteAllText`。
+- **Clickable 的子 View 会吞掉父容器的点击事件**：列表项里的图标 `tvDlLabel` 设了 `clickable="true"`，导致外层 `btnDownload` 的 `setOnClickListener` 永远不触发（表现为"下载/删除点不了"）。子 View 应该 `clickable="false"`。
+- **清后台重启后 Service 已被杀死**，`service` 为 null，任何 `service?.toggle()` 都静默失败。按钮逻辑必须有兜底：用持久化的 `currentSong` 重新 `playSong()`。
+- **只恢复 UI 文字不够**，播放状态恢复要同时还原：歌名、歌手、播放状态、进度、圆点位置，并把恢复出的歌设成 `currentSong`（否则按钮拿不到可播的歌）。
 - `Add-Content` 写中文必须带 `-Encoding UTF8`，否则 936 代码页乱码。
