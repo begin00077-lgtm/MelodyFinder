@@ -79,16 +79,19 @@
             android:layout_width="52dp"
             android:layout_height="40dp"
             android:layout_marginStart="6dp"
-            android:background="@drawable/bg_chip">
-
-            <ImageView
-            android:id="@+id/tvDlLabel"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:scaleType="center"
-            android:src="@drawable/ic_download"
+            android:background="@drawable/bg_chip"
             android:clickable="true"
-            android:focusable="false" />
+            android:focusable="false">
+
+            <!-- 图标不拦截点击，事件交给外层 FrameLayout -->
+            <ImageView
+                android:id="@+id/tvDlLabel"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:scaleType="center"
+                android:src="@drawable/ic_download"
+                android:clickable="false"
+                android:focusable="false" />
         </FrameLayout>
     </LinearLayout>
 </LinearLayout>
