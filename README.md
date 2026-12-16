@@ -51,13 +51,13 @@ res/                         布局、图标、资源
 
 ### 播放条进度条：圆点必须与 SeekBar 彻底分离
 
-这是整个项目耗时最久的一个 UI 问题。
+这是整个项目耗时最久的一个 UI 问题，前后推翻重来十几次。
 
-**需求**：进度条线条紧贴播放器上沿，圆点浮在播放器上层，背景透明。
+**需求**：进度条线条紧贴播放器上沿、背景全透明、圆点浮在播放器上层。
 
-**关键约束**：`SeekBar` 的 `android:thumb` **永远绘制在控件自身边界内**。为了线条贴顶把 SeekBar 压到 3~4dp 高之后，12dp 的圆点必然被裁剪。
+**核心约束**：`SeekBar` 的 `android:thumb` **永远绘制在控件自身边界内**。一旦为了让线条贴顶而把 SeekBar 压到 3~4dp 高，12dp 的圆点就必然被裁掉。
 
-失败的尝试：
+失败的尝试（全部记录，避免后人重踩）：
 
 | 方案 | 结果 |
 |---|---|
@@ -66,14 +66,14 @@ res/                         布局、图标、资源
 | 反射设置 `mThumbOffset` | 圆点卡死在左端不动 |
 | 轨道画顶部 + 手动 `setBounds` 上移 thumb | 上半圆被削掉 |
 | 外层 FrameLayout 设 `clipChildren=false` | 只对子 View 生效，圆点仍在 SeekBar 内被裁 |
+| 圆点缩到 4dp 与线条同粗 | 能贴顶，但圆点几乎看不见 |
 
-**最终方案：把圆点做成 FrameLayout 的最上层独立 View。**
+**最终方案：把圆点做成 FrameLayout 的最上层独立 View，坐标由代码计算。**
 
 ```xml
 <FrameLayout android:id="@+id/miniBar"
     android:clipChildren="false"
-    android:clipToPadding="false"
-    android:paddingTop="4dp">              <!-- 给圆点上半部分留空间 -->
+    android:clipToPadding="false">
 
     <LinearLayout android:layout_height="64dp">...</LinearLayout>  <!-- 底层：歌名/按钮 -->
 
@@ -91,32 +91,56 @@ res/                         布局、图标、资源
 </FrameLayout>
 ```
 
-代码中按进度定位：
+定位代码：
 
 ```kotlin
 private fun syncProgressDot(progress0to1000: Int) {
-    val w = miniProgress.width; if (w <= 0) return
+    val w = miniProgress.width; if (w <= 0) { /* post 到下一帧重试 */ return }
     val dpi = resources.displayMetrics.density
     val dotW = miniProgressDot.width
+    val dotH = miniProgressDot.height
+
+    // 水平
+    val padL = miniProgress.paddingLeft
     val p = progress0to1000.coerceIn(0, 1000) / 1000f
-    val travel = w - miniProgress.paddingLeft - miniProgress.paddingRight - dotW
-    miniProgressDot.x = miniProgress.paddingLeft + travel * p
-    miniProgressDot.y = 1.5f * dpi - dotW / 2f   // 圆心对齐顶部 3dp 线条
+    val travel = w - padL - miniProgress.paddingRight - dotW
+    miniProgressDot.translationX = padL + travel * p
+
+    // 垂直：线条画在 SeekBar 顶部 3dp 内，中心在 1.5dp
+    val lineCenterY = 1.5f * dpi
+    miniProgressDot.translationY = lineCenterY - dotH / 2f
 }
 ```
 
-线条用 layer-list 画在控件顶部，下方透明：
+---
 
-```xml
-<item android:id="@android:id/background" android:top="0dp" android:bottom="17dp">
-    <solid android:color="#3A4048" />
-<item android:id="@android:id/progress" android:top="0dp" android:bottom="17dp">
-    <clip><solid android:color="#C8F03C" /></clip>
+#### 三个必须记住的坑
+
+**① 根布局也必须 `clipChildren="false"`**
+
+`miniBar` 自己设了不管用 —— 真正裁剪圆点的是 `miniBar` 的父容器（根 `LinearLayout`）。圆点 `y` 为负数会溢出到 `miniBar` 上边界之外，被根布局裁成一条缝，现象是"圆点只剩中间一条"。
+
+**② 定位必须用 `translationX/translationY`，不能直接赋 `x`/`y`**
+
+赋给 View 的 `x`/`y` 如果算出负值（圆点 12dp、线条在 1.5dp 处时 `y = 1.5 - 6 = -4.5dp`），`FrameLayout.layout()` 会把它**钳回 0**，圆点于是贴在顶部而不是对齐线条。`translation` 是绘制阶段偏移，不受布局约束。
+
+**③ 布局未测量完时 `width` 为 0，必须延迟重试**
+
+`restoreFromService()` 在 Service 绑定时调用，那时 `miniProgress.width` 还是 0。直接 `return` 会让圆点停在默认位置，**直到播放开始后 ticker 再次调用才纠正**——表现就是"清后台重启后圆点位置不对，一播放又好了"。正确做法：
+
+```kotlin
+if (w <= 0) {
+    if (!dotRetryScheduled) {
+        dotRetryScheduled = true
+        miniProgress.post { dotRetryScheduled = false; syncProgressDot(pendingDotProgress) }
+    }
+    return
+}
 ```
 
-**最容易忽略的一环：根布局也必须 `clipChildren="false"`。**
+**④ 恢复界面状态时要主动调用一次 `syncProgressDot`**
 
-`miniBar` 自己设了不够 —— 真正裁剪圆点的是 `miniBar` 的父容器。圆点 `y` 为负数会溢出到 `miniBar` 上边界之外，被根 `LinearLayout` 裁成一条缝，现象就是"圆点只剩中间一条，看起来像没在最上层"。
+只恢复文字、不恢复进度和圆点，同样会出现"圆点停在最左端"。
 
 ### 其他坑
 
