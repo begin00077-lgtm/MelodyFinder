@@ -29,6 +29,10 @@ class PlaybackService : Service() {
         const val ACTION_START_PLAYBACK = "com.example.melodyfinder.START_PLAYBACK"
         const val CHANNEL_ID = "melody_playback"
         const val NOTIF_ID = 1001
+        const val ACTION_TOGGLE = "com.example.melodyfinder.TOGGLE"
+        const val ACTION_NEXT = "com.example.melodyfinder.NEXT"
+        const val ACTION_PREV = "com.example.melodyfinder.PREV"
+        const val ACTION_CLOSE = "com.example.melodyfinder.CLOSE"
 
         @Volatile var instance: PlaybackService? = null
             private set
@@ -53,6 +57,10 @@ class PlaybackService : Service() {
     var onState: ((playing: Boolean, positionMs: Long, durationMs: Long) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
     var onCompleted: (() -> Unit)? = null
+    /** 通知栏「下一首 / 上一首 / 关闭」回调，由 MainActivity 接线 */
+    var onNext: (() -> Unit)? = null
+    var onPrev: (() -> Unit)? = null
+    var onClose: (() -> Unit)? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -63,6 +71,17 @@ class PlaybackService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // 必须在 5 秒内调用，否则 ANR
         startForeground(NOTIF_ID, buildNotification("准备播放"))
+
+        when (intent?.action) {
+            ACTION_TOGGLE -> runCatching { toggle() }
+            ACTION_NEXT -> runCatching { onNext?.invoke(); }
+            ACTION_PREV -> runCatching { onPrev?.invoke(); }
+            ACTION_CLOSE -> {
+                runCatching { onClose?.invoke() }
+                stopForeground(true)
+                stopSelf()
+            }
+        }
         return START_STICKY
     }
 
@@ -81,23 +100,129 @@ class PlaybackService : Service() {
         }
     }
 
+    /** App 是否在前台：在前台时不显示通知控制器 */
+    @Volatile
+    var appVisible = false
+
+    /** 用 App 图标作为通知封面 */
+    private fun iconBitmap(): android.graphics.Bitmap? = try {
+        val d = android.graphics.drawable.Icon.createWithResource(
+            this, R.mipmap.ic_launcher
+        ).loadDrawable(this)
+        if (d == null) null else {
+            val bmp = android.graphics.Bitmap.createBitmap(
+                d.intrinsicWidth.coerceAtLeast(1), d.intrinsicHeight.coerceAtLeast(1),
+                android.graphics.Bitmap.Config.ARGB_8888
+            )
+            val c = android.graphics.Canvas(bmp)
+            d.setBounds(0, 0, c.width, c.height)
+            d.draw(c)
+            bmp
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun actionIntent(action: String, code: Int): PendingIntent {
+        val i = Intent(this, PlaybackService::class.java).setAction(action)
+        return PendingIntent.getService(
+            this, code, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     private fun buildNotification(text: String): Notification {
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val song = currentSong
+        val isPlayingNow = try { mp?.isPlaying() == true } catch (_: Exception) { false }
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
-        return b.setContentTitle("MelodyFinder")
-            .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_media_play)
+
+        builder.setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(song?.title ?: "MelodyFinder")
+            .setContentText(song?.let { it.artist } ?: text)
             .setContentIntent(open)
-            .setOngoing(true)
-            .build()
+            .setOngoing(false)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setShowWhen(false)
+
+        iconBitmap()?.let { builder.setLargeIcon(it) }
+
+        // 上一首 / 播放暂停 / 下一首 / 关闭
+        builder.addAction(
+            Notification.Action.Builder(
+                android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_prev),
+                "上一首", actionIntent(ACTION_PREV, 1)
+            ).build()
+        )
+        builder.addAction(
+            Notification.Action.Builder(
+                android.graphics.drawable.Icon.createWithResource(
+                    this, if (isPlayingNow) R.drawable.ic_pause else R.drawable.ic_play
+                ),
+                if (isPlayingNow) "暂停" else "播放", actionIntent(ACTION_TOGGLE, 2)
+            ).build()
+        )
+        builder.addAction(
+            Notification.Action.Builder(
+                android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_next),
+                "下一首", actionIntent(ACTION_NEXT, 3)
+            ).build()
+        )
+        builder.addAction(
+            Notification.Action.Builder(
+                android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_delete),
+                "关闭", actionIntent(ACTION_CLOSE, 4)
+            ).build()
+        )
+
+        // 媒体风格样式（通知栏里显示成媒体卡片）
+        @Suppress("DEPRECATION")
+        builder.setStyle(Notification.MediaStyle().setShowActionsInCompactView(0, 1, 2))
+
+        return builder.build()
+    }
+
+    /** 歌曲状态变化时刷新通知 */
+    /** 关闭通知并停止播放（通知栏「关闭」按钮） */
+    fun stop() {
+        runCatching { killAllPlayers() }
+        currentSong = null
+        runCatching { stopForeground(true) }
+        runCatching {
+            getSystemService(NotificationManager::class.java).cancel(NOTIF_ID)
+        }
+    }
+
+    fun refreshNotification() {
+        if (appVisible) return
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(NOTIF_ID, buildNotification("正在播放"))
+        }
+    }
+
+    /** App 进入前台：隐藏通知控制器 */
+    fun hideControlNotification() {
+        appVisible = true
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.cancel(NOTIF_ID)
+        }
+    }
+
+    /** App 退到后台：显示通知控制器 */
+    fun showControlNotification() {
+        appVisible = false
+        if (currentSong == null && mp == null) return
+        refreshNotification()
     }
 
     private fun notifyState(text: String) {
