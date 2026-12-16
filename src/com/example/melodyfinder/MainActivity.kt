@@ -1,0 +1,1060 @@
+package com.example.melodyfinder
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.DocumentsContract
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.BaseAdapter
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.ProgressBar
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+
+/**
+ * 主界面：
+ *   底部导航 = 在线歌曲 | 本地音乐 | 设置
+ *   在线歌曲：首页（搜索 + 榜单/分类）-> 二级页（歌曲列表，支持多选批量下载）
+ *   本地音乐：手机音频列表，播放/单删/批量删/添加
+ *   设置：下载目录与音源
+ */
+class MainActivity : Activity() {
+
+    private val main = Handler(Looper.getMainLooper())
+    private val io = Executors.newFixedThreadPool(3)
+
+    // 页面
+    private lateinit var pageOnlineHome: View
+    private lateinit var pageOnlineList: View
+    private lateinit var pageLocal: View
+    private lateinit var pageSettings: View
+    private lateinit var tvPageTitle: TextView
+    private lateinit var tvPageSub: TextView
+    private lateinit var btnBack: TextView
+    private lateinit var btnSelectMode: TextView
+
+    // 在线列表
+    private lateinit var listSongs: ListView
+    private lateinit var tvListHint: TextView
+    private lateinit var progressList: ProgressBar
+    private lateinit var barSelection: View
+    private lateinit var tvSelCount: TextView
+    private val songs = ArrayList<SongCatalog.Song>()
+    private lateinit var songAdapter: SongAdapter
+    private var currentSection: SongCatalog.Section? = null
+    private var onlineMode = OnlineMode.SECTION
+    private val selectedOnline = HashSet<String>()
+
+    enum class OnlineMode { SECTION, SEARCH }
+    enum class SubState { HOME, LIST }
+
+    /** 在线页当前子状态（切到别的 Tab 再切回来要还原） */
+    private var onlineSubState = SubState.HOME
+    private var onlineListTitle = "发现好歌"
+    private var onlineListSub = ""
+
+    // 本地音乐
+    private lateinit var listLocal: ListView
+    private lateinit var tvLocalHint: TextView
+    private lateinit var barLocalSelection: View
+    private lateinit var tvLocalSelCount: TextView
+    private lateinit var btnLocalAdd: android.widget.ImageView
+    private val localSongs = ArrayList<LocalLibrary.Track>()
+    private lateinit var localAdapter: LocalAdapter
+    private val selectedLocal = HashSet<String>()
+    private var localSelectMode = false
+
+    // 常驻播放条
+    private lateinit var miniTitle: TextView
+    private lateinit var miniArtist: TextView
+    private lateinit var miniPlay: android.widget.ImageView
+    private lateinit var miniProgress: SeekBar
+    private lateinit var miniProgressDot: View
+    @Volatile private var barDragging = false
+
+    // 导航
+    private lateinit var navOnline: View
+    private lateinit var navLocal: View
+    private lateinit var navSettings: View
+    private lateinit var navOnlineIcon: TextView
+    private lateinit var navOnlineText: TextView
+    private lateinit var navLocalIcon: TextView
+    private lateinit var navLocalText: TextView
+    private lateinit var navSettingsIcon: TextView
+    private lateinit var navSettingsText: TextView
+
+    private var currentTab = 0
+
+    // 设置
+    private lateinit var tvFolder: TextView
+    private var downloadTreeUri: Uri? = null
+
+    // 服务与状态
+    private var service: PlaybackService? = null
+    private var bound = false
+    private var currentSong: SongCatalog.Song? = null
+    private var currentLocal: LocalLibrary.Track? = null
+    private var playing = false
+
+    private val downloadProgress = ConcurrentHashMap<String, Int>()
+
+    companion object {
+        private const val REQ_FOLDER = 3001
+        private const val REQ_ADD_LOCAL = 3002
+        private const val PREFS = "melodyfinder"
+        private const val KEY_FOLDER = "download_tree"
+        private const val KEY_HQ = "netease_hq"
+        @Volatile var sharedService: PlaybackService? = null
+        @Volatile var sharedNext: (() -> Unit)? = null
+        @Volatile var sharedPrev: (() -> Unit)? = null
+        @Volatile var sharedDownloadCurrent: (() -> Unit)? = null
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+        AppCtxHolder.ctx = applicationContext
+
+        pageOnlineHome = findViewById(R.id.pageOnlineHome)
+        pageOnlineList = findViewById(R.id.pageOnlineList)
+        pageLocal = findViewById(R.id.pageLocal)
+        pageSettings = findViewById(R.id.pageSettings)
+        tvPageTitle = findViewById(R.id.tvPageTitle)
+        tvPageSub = findViewById(R.id.tvPageSub)
+        btnBack = findViewById(R.id.btnBack)
+        btnSelectMode = findViewById(R.id.btnSelectMode)
+
+        listSongs = findViewById(R.id.listSongs)
+        tvListHint = findViewById(R.id.tvListHint)
+        progressList = findViewById(R.id.progressList)
+        barSelection = findViewById(R.id.barSelection)
+        tvSelCount = findViewById(R.id.tvSelCount)
+
+        listLocal = findViewById(R.id.listLocal)
+        tvLocalHint = findViewById(R.id.tvLocalHint)
+        barLocalSelection = findViewById(R.id.barLocalSelection)
+        tvLocalSelCount = findViewById(R.id.tvLocalSelCount)
+        btnLocalAdd = findViewById(R.id.btnLocalAdd)
+
+        miniTitle = findViewById(R.id.miniTitle)
+        miniArtist = findViewById(R.id.miniArtist)
+        miniPlay = findViewById(R.id.miniPlay)
+        miniProgress = findViewById(R.id.miniProgress)
+        miniProgressDot = findViewById(R.id.miniProgressDot)
+        tvFolder = findViewById(R.id.tvFolder)
+
+        navOnline = findViewById(R.id.navOnline)
+        navLocal = findViewById(R.id.navLocal)
+        navSettings = findViewById(R.id.navSettings)
+        navOnlineIcon = findViewById(R.id.navOnlineIcon)
+        navOnlineText = findViewById(R.id.navOnlineText)
+        navLocalIcon = findViewById(R.id.navLocalIcon)
+        navLocalText = findViewById(R.id.navLocalText)
+        navSettingsIcon = findViewById(R.id.navSettingsIcon)
+        navSettingsText = findViewById(R.id.navSettingsText)
+
+        songAdapter = SongAdapter()
+        listSongs.adapter = songAdapter
+        localAdapter = LocalAdapter()
+        listLocal.adapter = localAdapter
+
+        buildSections()
+        bindNav()
+        bindSearch()
+        bindOnlineSelection()
+        bindLocal()
+        bindMiniBar()
+        bindSettings()
+        restoreFolder()
+
+        btnBack.setOnClickListener { goBack() }
+        btnSelectMode.setOnClickListener { toggleOnlineSelectMode() }
+
+        DownloadManager.init(applicationContext)
+        DownloadManager.onChange = {
+            main.post {
+                songAdapter.notifyDataSetChanged()
+            }
+        }
+
+        PlaybackService.start(this)
+        bindService(Intent(this, PlaybackService::class.java), conn, BIND_AUTO_CREATE)
+
+        selectTab(0)
+        startBarTicker()
+        // 启动时：补扫下载目录，并把已有文件登记为「已下载」（在线列表按钮才能置灰）
+        downloadTreeUri?.let { tree ->
+            DownloadManager.rescanFolder(this, tree)
+            io.execute {
+                val list = LocalLibrary.scan(this, tree)
+                for (item in list) {
+                    DownloadManager.markDownloaded(applicationContext, item.title, item.artist, item.durationMs)
+                }
+                main.post { songAdapter.notifyDataSetChanged() }
+            }
+        }
+    }
+
+    /**
+     * 圆点是独立 View，浮在 SeekBar 上层（miniBar 是 FrameLayout 且 clipChildren=false）。
+     * 按进度把它水平移到线条对应位置，垂直对齐顶部那条 3dp 线。
+     */
+    private fun syncProgressDot(progress0to1000: Int) {
+        if (!this::miniProgressDot.isInitialized) return
+        val w = miniProgress.width
+        if (w <= 0) return
+        val dpi = resources.displayMetrics.density
+        val dotW = miniProgressDot.width.takeIf { it > 0 } ?: (12 * dpi).toInt()
+        val padL = miniProgress.paddingLeft
+        val padR = miniProgress.paddingRight
+        val p = progress0to1000.coerceIn(0, 1000) / 1000f
+        val travel = (w - padL - padR - dotW).coerceAtLeast(0)
+        miniProgressDot.x = padL + travel * p
+        // 垂直：圆心对齐顶部 3dp 线条的中心
+        val lineCenter = 1.5f * dpi
+        miniProgressDot.y = lineCenter - dotW / 2f
+    }
+
+// ================= 导航 =================
+
+    private fun bindNav() {
+        navOnline.setOnClickListener { selectTab(0) }
+        navLocal.setOnClickListener { selectTab(1) }
+        navSettings.setOnClickListener { selectTab(2) }
+    }
+
+    private fun selectTab(tab: Int) {
+        currentTab = tab
+        pageOnlineHome.visibility = View.GONE
+        pageOnlineList.visibility = View.GONE
+        pageLocal.visibility = View.GONE
+        pageSettings.visibility = View.GONE
+        btnBack.visibility = View.GONE
+        btnSelectMode.visibility = View.GONE
+
+        val on = 0xFFC8F03C.toInt()
+        val off = 0xFF6B717C.toInt()
+        navOnlineIcon.setTextColor(if (tab == 0) on else off)
+        navOnlineText.setTextColor(if (tab == 0) on else off)
+        navOnline.setBackgroundColor(if (tab == 0) 0xFF1B1F24.toInt() else 0x00000000)
+        navLocalIcon.setTextColor(if (tab == 1) on else off)
+        navLocalText.setTextColor(if (tab == 1) on else off)
+        navLocal.setBackgroundColor(if (tab == 1) 0xFF1B1F24.toInt() else 0x00000000)
+        navSettingsIcon.setTextColor(if (tab == 2) on else off)
+        navSettingsText.setTextColor(if (tab == 2) on else off)
+        navSettings.setBackgroundColor(if (tab == 2) 0xFF1B1F24.toInt() else 0x00000000)
+
+        when (tab) {
+            0 -> {
+                setHeaderVisible(true)
+                // 恢复上次离开时的在线页状态：主页 或 某个榜单列表
+                if (onlineSubState == SubState.LIST) {
+                    pageOnlineList.visibility = View.VISIBLE
+                    btnBack.visibility = View.VISIBLE
+                    btnSelectMode.visibility = View.VISIBLE
+                    tvPageTitle.text = onlineListTitle
+                    tvPageSub.text = onlineListSub
+                    if (songs.isEmpty()) restoreOnlineList()
+                } else {
+                    pageOnlineHome.visibility = View.VISIBLE
+                    tvPageTitle.text = "发现好歌"
+                    tvPageSub.text = ""
+                }
+            }
+            1 -> {
+                pageLocal.visibility = View.VISIBLE
+                setHeaderVisible(false)
+                loadLocal()
+            }
+            2 -> {
+                pageSettings.visibility = View.VISIBLE
+                setHeaderVisible(false)
+            }
+        }
+    }
+
+private fun setHeaderVisible(visible: Boolean) {
+        val v = if (visible) View.VISIBLE else View.GONE
+        tvPageTitle.visibility = v
+        tvPageSub.visibility = v
+    }
+
+    /** 离开再回来时，把在线列表重新载入（数据在内存里就秒开） */
+    private fun restoreOnlineList() {
+        val sec = currentSection ?: return
+        loadSection(sec, force = false)
+    }
+
+    private fun goBack() {
+        if (currentTab == 0) {
+            pageOnlineList.visibility = View.GONE
+            pageOnlineHome.visibility = View.VISIBLE
+            btnBack.visibility = View.GONE
+            btnSelectMode.visibility = View.GONE
+            tvPageTitle.text = "发现好歌"
+            tvPageSub.text = ""
+            onlineSubState = SubState.HOME
+            exitOnlineSelectMode()
+        }
+    }
+
+    // ================= 在线歌曲：首页 =================
+
+    private fun buildSections() {
+        val box = findViewById<LinearLayout>(R.id.boxSections)
+        box.removeAllViews()
+        val groups = listOf(
+            "榜单" to SongCatalog.SECTIONS.take(4),
+            "分类" to SongCatalog.SECTIONS.drop(4),
+        )
+        for ((gname, items) in groups) {
+            val g = TextView(this)
+            g.text = gname
+            g.setTextColor(0xFFFFFFFF.toInt())
+            g.textSize = 18f
+            g.setTypeface(null, android.graphics.Typeface.BOLD)
+            val glp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            glp.setMargins(dp(2), dp(12), 0, dp(6))
+            g.layoutParams = glp
+            box.addView(g)
+
+            var row: LinearLayout? = null
+            for ((i, sec) in items.withIndex()) {
+                if (i % 2 == 0) {
+                    row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        )
+                    }
+                    box.addView(row)
+                }
+                row?.addView(makeCard(sec))
+            }
+        }
+        findViewById<TextView>(R.id.tvHomeHint).text =
+            "榜单歌名与歌手取自权威榜单，每天自动更新。"
+    }
+
+    private fun makeCard(sec: SongCatalog.Section): TextView {
+        val t = TextView(this)
+        t.text = sec.name
+        t.setTextColor(0xFFE9E9EE.toInt())
+        t.textSize = 15f
+        t.gravity = android.view.Gravity.CENTER
+        t.background = getDrawable(R.drawable.bg_chip)
+        val lp = LinearLayout.LayoutParams(0, dp(68), 1f)
+        lp.setMargins(dp(4), dp(4), dp(4), dp(4))
+        t.layoutParams = lp
+        t.setOnClickListener { openSection(sec) }
+        return t
+    }
+
+    private fun bindSearch() {
+        val edt = findViewById<EditText>(R.id.edtSearch)
+        edt.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
+                doSearch(); true
+            } else false
+        }
+        findViewById<View>(R.id.btnSearch).setOnClickListener { doSearch() }
+    }
+
+    private fun doSearch() {
+        val edt = findViewById<EditText>(R.id.edtSearch)
+        val q = edt.text.toString().trim()
+        if (q.isBlank()) { toast("请输入歌名或歌手"); return }
+        // 切到列表页
+        pageOnlineHome.visibility = View.GONE
+        pageOnlineList.visibility = View.VISIBLE
+        btnBack.visibility = View.VISIBLE
+        btnSelectMode.visibility = View.VISIBLE
+        tvPageTitle.text = "搜索结果"
+        tvPageSub.text = q
+        onlineMode = OnlineMode.SEARCH
+        currentSection = null
+        onlineSubState = SubState.LIST
+        onlineListTitle = "搜索结果"
+        onlineListSub = q
+        exitOnlineSelectMode()
+
+        progressList.visibility = View.VISIBLE
+        tvListHint.text = "正在搜索并匹配音源…"
+        songs.clear(); songAdapter.notifyDataSetChanged()
+
+        io.execute {
+            var err = ""
+            var list: List<SongCatalog.Song> = emptyList()
+            try {
+                list = SongCatalog.searchOnline(q)
+            } catch (e: Exception) {
+                err = e.message ?: "搜索失败"
+            }
+            main.post {
+                progressList.visibility = View.GONE
+                if (list.isEmpty()) {
+                    tvListHint.text = if (err.isNotBlank()) "搜索失败：$err" else "没有找到结果"
+                } else {
+                    songs.clear(); songs.addAll(list)
+                    songAdapter.notifyDataSetChanged()
+                    tvListHint.text = "共 ${list.size} 首 · 点播放 · 点 ↓ 下载 MP3"
+                    onlineListSub = ""
+                }
+            }
+        }
+    }
+
+    // ================= 在线歌曲：列表 =================
+
+    private fun openSection(sec: SongCatalog.Section) {
+        currentSection = sec
+        onlineMode = OnlineMode.SECTION
+        pageOnlineHome.visibility = View.GONE
+        pageOnlineList.visibility = View.VISIBLE
+        btnBack.visibility = View.VISIBLE
+        btnSelectMode.visibility = View.VISIBLE
+        tvPageTitle.text = sec.name
+        tvPageSub.text = ""
+        onlineSubState = SubState.LIST
+        onlineListTitle = sec.name
+        onlineListSub = ""
+        exitOnlineSelectMode()
+        loadSection(sec, force = false)
+    }
+
+    private fun loadSection(sec: SongCatalog.Section, force: Boolean) {
+        progressList.visibility = View.VISIBLE
+        tvListHint.text = "正在加载「${sec.name}」…"
+        io.execute {
+            var err = ""
+            var list: List<SongCatalog.Song> = emptyList()
+            try {
+                list = SongCatalog.load(sec.id, force)
+            } catch (e: Exception) {
+                err = e.message ?: "加载失败"
+            }
+            main.post {
+                progressList.visibility = View.GONE
+                if (currentSection?.id != sec.id || onlineMode != OnlineMode.SECTION) return@post
+                if (list.isEmpty()) {
+                    tvListHint.text = if (err.isNotBlank()) "加载失败：$err" else "没有内容"
+                } else {
+                    songs.clear(); songs.addAll(list)
+                    songAdapter.notifyDataSetChanged()
+                    tvListHint.text = "共 ${list.size} 首 · 点播放 · 点 ↓ 下载 MP3"
+                    tvPageSub.text = ""
+                    onlineListSub = ""
+                }
+            }
+        }
+    }
+
+    private fun bindOnlineSelection() {
+        btnSelectMode.setOnClickListener { toggleOnlineSelectMode() }
+        findViewById<View>(R.id.btnSelAll).setOnClickListener {
+            if (selectedOnline.size == songs.size) selectedOnline.clear()
+            else songs.forEach { selectedOnline.add(it.key()) }
+            refreshOnlineSel()
+            songAdapter.notifyDataSetChanged()
+        }
+        findViewById<View>(R.id.btnSelDownload).setOnClickListener {
+            if (selectedOnline.isEmpty()) { toast("请先选择歌曲"); return@setOnClickListener }
+            val picks = songs.filter { selectedOnline.contains(it.key()) }
+            batchDownload(picks)
+        }
+    }
+
+    private var onlineSelectMode = false
+
+    private fun toggleOnlineSelectMode() {
+        if (onlineSelectMode) exitOnlineSelectMode()
+        else {
+            onlineSelectMode = true
+            barSelection.visibility = View.VISIBLE
+            btnSelectMode.text = "取消"
+            refreshOnlineSel()
+            songAdapter.notifyDataSetChanged()
+        }
+    }
+
+    private fun exitOnlineSelectMode() {
+        onlineSelectMode = false
+        barSelection.visibility = View.GONE
+        btnSelectMode.text = "多选"
+        selectedOnline.clear()
+        refreshOnlineSel()
+        songAdapter.notifyDataSetChanged()
+    }
+
+    private fun refreshOnlineSel() {
+        tvSelCount.text = "已选 ${selectedOnline.size} 首"
+    }
+
+    private fun batchDownload(picks: List<SongCatalog.Song>) {
+        if (downloadTreeUri == null) {
+            toast("请先在设置里选择下载文件夹")
+            selectTab(2)
+            return
+        }
+        toast("开始批量下载 ${picks.size} 首")
+        picks.forEachIndexed { idx, s ->
+            main.postDelayed({ onDownloadClicked(s) }, idx * 900L)
+        }
+    }
+
+    private fun SongCatalog.Song.key(): String = "$title|$artist"
+
+    private inner class SongAdapter : BaseAdapter() {
+        override fun getCount(): Int = songs.size
+        override fun getItem(position: Int): Any = songs[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val v = convertView ?: LayoutInflater.from(this@MainActivity)
+                .inflate(R.layout.item_song, parent, false)
+            val s = songs[position]
+            v.findViewById<TextView>(R.id.tvIndex).text = (position + 1).toString()
+            v.findViewById<TextView>(R.id.tvTitle).text = s.title
+            v.findViewById<TextView>(R.id.tvArtist).text =
+                if (s.album.isNotBlank()) "${s.artist} · ${s.album}" else s.artist
+
+            val isCurrent = playingTitle() == s.title
+            v.findViewById<TextView>(R.id.tvTitle).setTextColor(
+                if (isCurrent) 0xFFC8F03C.toInt() else 0xFFF1F1F5.toInt()
+            )
+
+            val check = v.findViewById<CheckBox>(R.id.chkSelect)
+            val icon = v.findViewById<android.widget.ImageView>(R.id.tvPlayIcon)
+            if (onlineSelectMode) {
+                check.visibility = View.VISIBLE
+                check.isChecked = selectedOnline.contains(s.key())
+                icon.visibility = View.GONE
+                check.setOnClickListener {
+                    if (check.isChecked) selectedOnline.add(s.key()) else selectedOnline.remove(s.key())
+                    refreshOnlineSel()
+                }
+            } else {
+                check.visibility = View.GONE
+                icon.visibility = View.VISIBLE
+                icon.setImageResource(if (isCurrent && playing) R.drawable.ic_pause else R.drawable.ic_play)
+                icon.setColorFilter(if (isCurrent) 0xFFC8F03C.toInt() else 0xFFE9E9EE.toInt())
+                icon.setOnClickListener { onSongPlayClicked(s) }
+            }
+
+            val btnDl = v.findViewById<View>(R.id.btnDownload)
+            val label = v.findViewById<android.widget.ImageView>(R.id.tvDlLabel)
+            val k = s.key()
+            val pct = DownloadManager.pctOf(k)
+            when {
+                DownloadManager.isDownloaded(k) -> {
+                    // 已下载：灰底 + 勾，不可点
+                    btnDl.background = getDrawable(R.drawable.bg_done)
+                    label.setImageResource(R.drawable.ic_check)
+                    label.setColorFilter(0xFF6B717C.toInt())
+                    btnDl.isEnabled = false
+                }
+                pct >= 0 -> {
+                    val bg = FillProgress.make(this@MainActivity)
+                    FillProgress.setProgress(bg, pct)
+                    btnDl.background = bg
+                    label.setImageResource(R.drawable.ic_download)
+                    label.setColorFilter(0xFF141619.toInt())
+                    btnDl.isEnabled = true
+                }
+                else -> {
+                    btnDl.background = getDrawable(R.drawable.bg_chip)
+                    label.setImageResource(R.drawable.ic_download)
+                    label.clearColorFilter()
+                    btnDl.isEnabled = true
+                }
+            }
+            btnDl.setOnClickListener {
+                when {
+                    DownloadManager.isDownloaded(k) -> toast("这首歌已下载")
+                    DownloadManager.isDownloading(k) -> toast("正在下载中")
+                    else -> onDownloadClicked(s)
+                }
+            }
+            return v
+        }
+    }
+
+    private fun playingTitle(): String =
+        currentSong?.title ?: currentLocal?.title ?: ""
+
+    // ================= 播放 =================
+
+    private val conn = object : android.content.ServiceConnection {
+        override fun onServiceConnected(name: android.content.ComponentName?, b: android.os.IBinder?) {
+            service = (b as PlaybackService.LocalBinder).get()
+            bound = true
+            sharedService = service
+            service?.onState = { isPlaying, _, _ ->
+                main.post {
+                    playing = isPlaying
+                    miniPlay.setImageResource(if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play)
+                    songAdapter.notifyDataSetChanged()
+                    localAdapter.notifyDataSetChanged()
+                }
+            }
+            service?.onError = { msg ->
+                main.post {
+                    playing = false
+                    miniPlay.setImageResource(R.drawable.ic_play)
+                    miniArtist.text = "播放失败：$msg"
+                }
+            }
+            service?.onCompleted = { main.post { playNextInList() } }
+            sharedNext = { main.post { playNextInList() } }
+            sharedPrev = { main.post { playPrevInList() } }
+            sharedDownloadCurrent = { currentSong?.let { s -> main.post { onDownloadClicked(s) } } }
+        }
+
+        override fun onServiceDisconnected(name: android.content.ComponentName?) {
+            service = null; bound = false; sharedService = null
+        }
+    }
+
+    private fun onSongPlayClicked(s: SongCatalog.Song) {
+        if (currentSong?.key() == s.key()) { service?.toggle(); return }
+        playSong(s)
+    }
+
+    private fun playSong(song: SongCatalog.Song) {
+        currentSong = song
+        currentLocal = null
+        miniTitle.text = song.title
+        miniArtist.text = "${song.artist} · 正在匹配音源…"
+        miniPlay.setImageResource(R.drawable.ic_pause)
+        songAdapter.notifyDataSetChanged()
+
+        io.execute {
+            var stream: MusicSource.Stream? = null
+            var note = ""
+            if (getSharedPreferences(PREFS, 0).getBoolean(KEY_HQ, false)) {
+                runCatching {
+                    val cands = MusicSource.searchNetease(song.title, song.artist)
+                    val hit = cands.minByOrNull { Math.abs(it.durationMs - song.durationMs) }
+                        ?.takeIf { song.durationMs <= 0 || Math.abs(it.durationMs - song.durationMs) <= 5000 }
+                    if (hit != null) {
+                        stream = MusicSource.resolveNetease(hit.id)
+                        note = "网易云 320kbps"
+                    }
+                }
+            }
+            if (stream == null) {
+                try {
+                    val best = MusicSource.matchSources(song).first()
+                    stream = MusicSource.resolve(best)
+                    note = "B站 · ${best.title.take(20)}"
+                } catch (e: Exception) {
+                    main.post {
+                        miniArtist.text = "没找到音源：${e.message}"
+                        miniPlay.setImageResource(R.drawable.ic_play)
+                    }
+                    return@execute
+                }
+            }
+            val st = stream!!
+            main.post {
+                miniArtist.text = "${song.artist} · $note"
+                service?.play(st, song, song.title, song.artist)
+            }
+        }
+    }
+
+    private fun playLocal(t: LocalLibrary.Track) {
+        currentLocal = t
+        currentSong = null
+        miniTitle.text = t.title
+        miniArtist.text = "${t.artist} · 本地播放"
+        miniPlay.setImageResource(R.drawable.ic_pause)
+        localAdapter.notifyDataSetChanged()
+        try {
+            val st = MusicSource.Stream(t.uri.toString(), emptyMap())
+            val pseudo = SongCatalog.Song(t.title, t.artist, t.durationMs, t.album, "local")
+            service?.play(st, pseudo, t.title, t.artist)
+        } catch (e: Exception) {
+            miniArtist.text = "播放失败：${e.message}"
+        }
+    }
+
+    private fun playNextInList() {
+        if (currentTab == 1 && currentLocal != null) {
+            val idx = localSongs.indexOfFirst { it.id == currentLocal?.id }
+            if (idx >= 0 && idx + 1 < localSongs.size) playLocal(localSongs[idx + 1])
+            return
+        }
+        val cur = currentSong ?: return
+        val idx = songs.indexOfFirst { it.key() == cur.key() }
+        if (idx >= 0 && idx + 1 < songs.size) playSong(songs[idx + 1])
+    }
+
+    private fun playPrevInList() {
+        if (currentTab == 1 && currentLocal != null) {
+            val idx = localSongs.indexOfFirst { it.id == currentLocal?.id }
+            if (idx > 0) playLocal(localSongs[idx - 1])
+            return
+        }
+        val cur = currentSong ?: return
+        val idx = songs.indexOfFirst { it.key() == cur.key() }
+        if (idx > 0) playSong(songs[idx - 1])
+    }
+
+    private fun bindMiniBar() {
+        miniPlay.setOnClickListener { service?.toggle() }
+        findViewById<View>(R.id.miniNext).setOnClickListener { playNextInList() }
+        findViewById<View>(R.id.miniPrev).setOnClickListener { playPrevInList() }
+        listOf<Int>(R.id.miniTitle, R.id.miniArtist).forEach { id ->
+            findViewById<View>(id).setOnClickListener { openPlayer() }
+        }
+        miniProgress.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                syncProgressDot(progress)
+                if (!fromUser) return
+                val dur = service?.duration() ?: 0L
+                if (dur > 0) {
+                    val pos = dur * progress / 1000
+                    miniArtist.text = "${playingArtist()} · ${MusicSource.fmtTime(pos)} / ${MusicSource.fmtTime(dur)}"
+                }
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) { barDragging = true }
+            override fun onStopTrackingTouch(sb: SeekBar?) {
+                barDragging = false
+                val dur = service?.duration() ?: 0L
+                if (dur > 0 && sb != null) service?.seekTo(dur * sb.progress / 1000)
+            }
+        })
+    }
+
+    private fun playingArtist(): String = currentSong?.artist ?: currentLocal?.artist ?: ""
+
+    private fun openPlayer() {
+        if (service?.currentSong == null && currentSong == null && currentLocal == null) return
+        startActivity(Intent(this, PlayerActivity::class.java))
+    }
+
+    private var barTickerStopped = false
+
+    private fun startBarTicker() {
+        main.postDelayed(object : Runnable {
+            override fun run() {
+                if (barTickerStopped) return
+                try {
+                    val s = service
+                    if (s != null) {
+                        val pos = s.position()
+                        val dur = s.duration()
+                        if (dur > 0) {
+                            if (!barDragging) {
+                    val pg = (pos * 1000 / dur).toInt().coerceIn(0, 1000)
+                    miniProgress.progress = pg
+                    syncProgressDot(pg)
+                }
+                            miniArtist.text = "${playingArtist()} · ${MusicSource.fmtTime(pos)} / ${MusicSource.fmtTime(dur)}"
+                        }
+                        val np = s.isPlaying()
+                        if (np != playing) {
+                            playing = np
+                            miniPlay.setImageResource(if (np) R.drawable.ic_pause else R.drawable.ic_play)
+                            songAdapter.notifyDataSetChanged()
+                            localAdapter.notifyDataSetChanged()
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+                if (!barTickerStopped) main.postDelayed(this, 500)
+            }
+        }, 500)
+    }
+
+    // ================= 下载 =================
+
+    private fun onDownloadClicked(song: SongCatalog.Song) {
+        val tree = downloadTreeUri
+        if (tree == null) { toast("请先选择下载文件夹"); selectTab(2); return }
+        val k = song.key()
+        if (DownloadManager.isDownloaded(k)) { toast("这首歌已下载"); return }
+        if (DownloadManager.isDownloading(k)) return
+        DownloadManager.start(this, tree, song) { ok, msg ->
+            main.post {
+                toast(if (ok) "已保存：$msg" else "下载失败：$msg")
+                if (ok) loadLocalIfVisible()
+            }
+        }
+    }
+
+    private fun loadLocalIfVisible() {
+        if (currentTab == 1) loadLocal()
+    }
+
+    // ================= 本地音乐 =================
+
+    private fun bindLocal() {
+        btnLocalAdd.setOnClickListener { addLocalMusic() }
+        findViewById<View>(R.id.btnLocalSelect).setOnClickListener { toggleLocalSelect() }
+        findViewById<View>(R.id.btnLocalSelAll).setOnClickListener {
+            if (selectedLocal.size == localSongs.size) selectedLocal.clear()
+            else localSongs.forEach { selectedLocal.add(it.id) }
+            refreshLocalSel()
+            localAdapter.notifyDataSetChanged()
+        }
+        findViewById<View>(R.id.btnLocalDelete).setOnClickListener { deleteSelectedLocal() }
+    }
+
+    private fun loadLocal() {
+        tvLocalHint.text = "正在扫描本地音乐…"
+        io.execute {
+            val list = LocalLibrary.scan(this, downloadTreeUri)
+            // 本地已有的文件 = 已下载：登记后在线列表的下载按钮才能置灰
+            for (item in list) {
+                DownloadManager.markDownloaded(applicationContext, item.title, item.artist, item.durationMs)
+            }
+            main.post {
+                localSongs.clear(); localSongs.addAll(list)
+                localAdapter.notifyDataSetChanged()
+                songAdapter.notifyDataSetChanged()
+                tvLocalHint.text = if (list.isEmpty()) "没有找到本地音乐" else "共 ${list.size} 首 · 点击播放"
+            }
+        }
+    }
+
+    private fun toggleLocalSelect() {
+        localSelectMode = !localSelectMode
+        barLocalSelection.visibility = if (localSelectMode) View.VISIBLE else View.GONE
+        findViewById<TextView>(R.id.btnLocalSelect).text = if (localSelectMode) "取消" else "多选"
+        if (!localSelectMode) selectedLocal.clear()
+        refreshLocalSel()
+        localAdapter.notifyDataSetChanged()
+    }
+
+    private fun refreshLocalSel() {
+        tvLocalSelCount.text = "已选 ${selectedLocal.size} 首"
+    }
+
+    private fun deleteSelectedLocal() {
+        if (selectedLocal.isEmpty()) { toast("请先选择"); return }
+        AlertDialog.Builder(this)
+            .setTitle("删除")
+            .setMessage("确定删除选中的 ${selectedLocal.size} 首歌曲？此操作不可恢复。")
+            .setPositiveButton("删除") { _, _ ->
+                val targets = localSongs.filter { selectedLocal.contains(it.id) }
+                io.execute {
+                    var ok = 0
+                    for (t in targets) if (LocalLibrary.delete(this, t)) ok++
+                    main.post {
+                        toast("已删除 $ok 首")
+                        toggleLocalSelect()
+                        loadLocal()
+                    }
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun addLocalMusic() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "audio/*"
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        try { startActivityForResult(i, REQ_ADD_LOCAL) } catch (_: Exception) { toast("无法打开文件选择器") }
+    }
+
+    private inner class LocalAdapter : BaseAdapter() {
+        override fun getCount(): Int = localSongs.size
+        override fun getItem(position: Int): Any = localSongs[position]
+        override fun getItemId(position: Int): Long = position.toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val v = convertView ?: LayoutInflater.from(this@MainActivity)
+                .inflate(R.layout.item_song, parent, false)
+            val t = localSongs[position]
+            v.findViewById<TextView>(R.id.tvIndex).text = (position + 1).toString()
+            v.findViewById<TextView>(R.id.tvTitle).text = t.title
+
+            // 时长取不到就干脆不显示这一项，避免出现 "--:--"
+            val dur = if (t.durationMs > 0) t.durationMs
+            else DownloadManager.durationOf(t.title, t.artist)
+            val parts = ArrayList<String>()
+            parts.add(t.artist)
+            if (dur > 0) parts.add(MusicSource.fmtTime(dur))
+            parts.add(LocalLibrary.fmtSize(t.size))
+            v.findViewById<TextView>(R.id.tvArtist).text = parts.joinToString(" · ")
+
+            val isCur = currentLocal?.id == t.id
+            v.findViewById<TextView>(R.id.tvTitle).setTextColor(
+                if (isCur) 0xFFC8F03C.toInt() else 0xFFF1F1F5.toInt()
+            )
+
+            val check = v.findViewById<CheckBox>(R.id.chkSelect)
+            val icon = v.findViewById<android.widget.ImageView>(R.id.tvPlayIcon)
+            if (localSelectMode) {
+                check.visibility = View.VISIBLE
+                check.isChecked = selectedLocal.contains(t.id)
+                icon.visibility = View.GONE
+                check.setOnClickListener {
+                    if (check.isChecked) selectedLocal.add(t.id) else selectedLocal.remove(t.id)
+                    refreshLocalSel()
+                }
+            } else {
+                check.visibility = View.GONE
+                icon.visibility = View.VISIBLE
+                icon.setImageResource(if (isCur && playing) R.drawable.ic_pause else R.drawable.ic_play)
+                icon.setColorFilter(if (isCur) 0xFFC8F03C.toInt() else 0xFFE9E9EE.toInt())
+                icon.setOnClickListener { if (isCur) service?.toggle() else playLocal(t) }
+            }
+
+            // 本地音乐不需要下载按钮，只保留删除
+            val delBtn = v.findViewById<View>(R.id.btnDownload)
+            val delIcon = v.findViewById<android.widget.ImageView>(R.id.tvDlLabel)
+            delBtn.background = getDrawable(R.drawable.bg_chip)
+            delIcon.setImageResource(R.drawable.ic_delete)
+            delIcon.setColorFilter(0xFF8B919C.toInt())
+            delBtn.isEnabled = true
+            delBtn.setOnClickListener {
+                AlertDialog.Builder(this@MainActivity)
+                    .setMessage("删除「${t.title}」？")
+                    .setPositiveButton("删除") { _, _ ->
+                        io.execute {
+                            val ok = LocalLibrary.delete(this@MainActivity, t)
+                            main.post {
+                                toast(if (ok) "已删除" else "删除失败")
+                                loadLocal()
+                            }
+                        }
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+            return v
+        }
+    }
+
+    // ================= 设置 =================
+
+    private fun bindSettings() {
+        findViewById<View>(R.id.btnPickFolder).setOnClickListener { pickFolder() }
+        findViewById<CheckBox>(R.id.chkHQ).apply {
+            isChecked = getSharedPreferences(PREFS, 0).getBoolean(KEY_HQ, false)
+            setOnCheckedChangeListener { _, v ->
+                getSharedPreferences(PREFS, 0).edit().putBoolean(KEY_HQ, v).apply()
+            }
+        }
+    }
+
+    private fun restoreFolder() {
+        val s = getSharedPreferences(PREFS, 0).getString(KEY_FOLDER, null)
+        if (s != null) {
+            downloadTreeUri = Uri.parse(s)
+            tvFolder.text = "下载目录：${treeToPath(downloadTreeUri!!)}"
+        } else {
+            tvFolder.text = "尚未选择下载文件夹。"
+        }
+    }
+
+    private fun treeToPath(u: Uri): String = try {
+        val id = DocumentsContract.getTreeDocumentId(u)
+        val parts = id.split(":")
+        if (parts.size > 1 && parts[1].isNotBlank()) parts[1] else "/"
+    } catch (_: Exception) {
+        u.toString()
+    }
+
+    private fun pickFolder() {
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+        i.addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        )
+        try { startActivityForResult(i, REQ_FOLDER) } catch (_: Exception) { toast("无法打开选择器") }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_FOLDER && resultCode == RESULT_OK) {
+            val u = data?.data ?: return
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    u, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            downloadTreeUri = u
+            getSharedPreferences(PREFS, 0).edit().putString(KEY_FOLDER, u.toString()).apply()
+            tvFolder.text = "下载目录：${treeToPath(u)}"
+            toast("下载位置已设置")
+        }
+        if (requestCode == REQ_ADD_LOCAL && resultCode == RESULT_OK) {
+            loadLocal()
+            toast("已刷新本地音乐")
+        }
+    }
+
+    // ================= 返回键 =================
+
+    override fun onBackPressed() {
+        // 1) 多选模式：先取消多选，不退出列表
+        if (onlineSelectMode) {
+            exitOnlineSelectMode()
+            return
+        }
+        if (localSelectMode) {
+            toggleLocalSelect()
+            return
+        }
+        // 2) 在线列表页：返回榜单/分类主页
+        if (currentTab == 0 && pageOnlineList.visibility == View.VISIBLE) {
+            goBack()
+            return
+        }
+        // 3) 非首页 Tab：先回到「在线歌曲」首页
+        if (currentTab != 0) {
+            selectTab(0)
+            return
+        }
+        // 4) 已经在首页：连续按两次才退出
+        val now = System.currentTimeMillis()
+        if (now - lastBackPress < 2000) {
+            finish()
+        } else {
+            lastBackPress = now
+            toast("再按一次退出")
+        }
+    }
+
+    private var lastBackPress = 0L
+
+    // ================= 杂项 =================
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+    override fun onDestroy() {
+        barTickerStopped = true
+        main.removeCallbacksAndMessages(null)
+        try { if (bound) unbindService(conn) } catch (_: Exception) {}
+        bound = false
+        super.onDestroy()
+    }
+}
+
+/** 简单持有 application context */
+object AppCtxHolder {
+    @Volatile var ctx: android.content.Context? = null
+}
