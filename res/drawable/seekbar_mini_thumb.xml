@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 独立圆点：12dp 实心绿点 + 深色描边（由代码按进度定位，浮在 SeekBar 上层） -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="oval">
+    <solid android:color="#C8F03C" />
+    <stroke android:width="2dp" android:color="#1B1F24" />
+    <size android:width="12dp" android:height="12dp" />
+</shape>
