@@ -1,0 +1,19 @@
+﻿# 构建产物
+build/
+*.apk
+dist/
+
+# 但保留发布用的 APK
+!release/
+!release/*.apk
+
+# 调试 / 临时
+analysis/
+tmp/
+*.log
+*.pyc
+__pycache__/
+
+# 系统
+.DS_Store
+Thumbs.db
