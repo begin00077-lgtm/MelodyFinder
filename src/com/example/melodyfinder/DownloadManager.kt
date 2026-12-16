@@ -65,6 +65,13 @@ object DownloadManager {
         if (durationMs > 0 && !durations.containsKey(k)) rememberDuration(ctx, k, durationMs)
     }
 
+    /** 从「已下载」记录里移除（在线列表的下载按钮会恢复可点） */
+    fun forgetSong(title: String, artist: String) {
+        val k = key(title, artist)
+        downloaded.remove(k)
+        durations.remove(k)
+    }
+
     private fun persist(ctx: Context) {
         prefs(ctx).edit().putStringSet(KEY_DONE, HashSet(downloaded)).apply()
     }
