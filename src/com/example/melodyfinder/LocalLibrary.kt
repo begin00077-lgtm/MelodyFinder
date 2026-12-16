@@ -28,60 +28,32 @@ object LocalLibrary {
         val durationKnown: Boolean = true,
     )
 
-    fun scan(context: Context, downloadTree: Uri?): List<Track> {
-        val out = LinkedHashMap<String, Track>()   // key = displayName/title
+    fun scan(
+        context: Context,
+        downloadTree: Uri?,
+        extraDirs: List<String> = emptyList(),
+    ): List<Track> {
+        val out = LinkedHashMap<Long, Track>()   // key = 文件大小（同一文件唯一）
 
-        // ---------- 1) MediaStore ----------
-        val proj = arrayOf(
-            MediaStore.Audio.Media._ID,
-            MediaStore.Audio.Media.TITLE,
-            MediaStore.Audio.Media.ARTIST,
-            MediaStore.Audio.Media.ALBUM,
-            MediaStore.Audio.Media.DURATION,
-            MediaStore.Audio.Media.SIZE,
-        )
-        try {
-            context.contentResolver.query(
-                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, proj, null, null,
-                MediaStore.Audio.Media.DATE_MODIFIED + " DESC"
-            )?.use { c ->
-                val iId = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
-                val iTitle = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
-                val iArt = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
-                val iAlbum = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
-                val iDur = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
-                val iSize = c.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
-                while (c.moveToNext()) {
-                    val dur = c.getLong(iDur)
-                    val size = c.getLong(iSize)
-                    if (dur < 30_000 || size < 512 * 1024) continue
-                    val id = c.getLong(iId)
-                    val title = c.getString(iTitle)?.trim().orEmpty().ifBlank { "未知歌曲" }
-                    val artist = c.getString(iArt)?.trim().orEmpty()
-                        .let { if (it.isBlank() || it == "<unknown>") "未知歌手" else it }
-                    out[title + "|" + size] = Track(
-                        id = "ms:$id",
-                        title = title,
-                        artist = artist,
-                        album = c.getString(iAlbum)?.trim().orEmpty(),
-                        durationMs = dur,
-                        uri = ContentUris.withAppendedId(
-                            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id
-                        ),
-                        size = size,
-                    )
-                }
-            }
-        } catch (_: Exception) {
-        }
-
-        // ---------- 2) 下载目录（SAF 直接列目录） ----------
+        // ---------- 1) 本 App 下载目录（默认只扫这里）（SAF 直接列目录） ----------
         if (downloadTree != null) {
             try {
                 val dir = DocumentsContract.buildDocumentUriUsingTree(
                     downloadTree, DocumentsContract.getTreeDocumentId(downloadTree)
                 )
-                for ((name, uri) in DocumentHelper.listFiles(context, dir)) {
+                // 卸载重装会清掉持久化 URI 授权，这里显式检查并记录
+                val canRead = try {
+                    context.contentResolver.openInputStream(dir)?.use { true } ?: false
+                } catch (e: Exception) {
+                    android.util.Log.w("MelodyLocal", "SAF 无法访问 $dir: ${e.message}")
+                    false
+                }
+                if (!canRead) {
+                    android.util.Log.w("MelodyLocal", "SAF 授权已失效，需要重新选择下载文件夹")
+                }
+                val listed = DocumentHelper.listFiles(context, dir)
+                android.util.Log.i("MelodyLocal", "SAF 目录共 ${listed.size} 个文件")
+                for ((name, uri) in listed) {
                     if (!name.lowercase().endsWith(".mp3") &&
                         !name.lowercase().endsWith(".m4a") &&
                         !name.lowercase().endsWith(".flac")
@@ -102,7 +74,7 @@ object LocalLibrary {
                     }
                     val dur = AudioDuration.of(context, uri)
                     android.util.Log.i("MelodyDur", "name=$name size=$size dur=$dur")
-                    out[title + "|" + size] = Track(
+                    out[size] = Track(
                         id = "saf:" + uri.toString(),
                         title = title.ifBlank { base },
                         artist = artist,
@@ -117,7 +89,65 @@ object LocalLibrary {
             }
         }
 
-        return out.values.sortedWith(
+        // ---------- 2) 用户手动添加的目录（可选） ----------
+        // 默认只扫本 App 的下载目录，其余目录由用户手动添加。
+        val audioExt = setOf("mp3", "m4a", "flac", "wav", "ogg", "aac")
+        for (rootPath in extraDirs) {
+            val root = File(rootPath)
+            if (!root.isDirectory) continue
+            root.walkTopDown().maxDepth(3).forEach { f ->
+                if (!f.isFile) return@forEach
+                val ext = f.extension.lowercase()
+                if (ext !in audioExt) return@forEach
+                if (f.length() < 512 * 1024) return@forEach
+                val base = f.nameWithoutExtension
+                val title: String
+                val artist: String
+                val dash = base.lastIndexOf(" - ")
+                if (dash > 0) {
+                    title = base.substring(0, dash).trim()
+                    artist = base.substring(dash + 3).trim().ifBlank { "未知歌手" }
+                } else {
+                    title = base.trim()
+                    artist = "未知歌手"
+                }
+                val dur = AudioDuration.of(f)
+                out[f.length()] = Track(
+                    id = "file:" + f.absolutePath,
+                    title = title.ifBlank { base },
+                    artist = artist,
+                    album = "",
+                    durationMs = dur,
+                    uri = Uri.fromFile(f),
+                    size = f.length(),
+                    durationKnown = dur > 0,
+                )
+            }
+        }
+        if (extraDirs.isNotEmpty()) {
+            android.util.Log.i("MelodyLocal", "额外目录 ${extraDirs.size} 个，共 ${out.size} 首")
+        }
+
+        // ---- 最终去重：同一文件可能被 MediaStore / SAF / 文件系统重复扫到 ----
+        // 用「文件大小」作为主键最可靠（同一文件 size 完全相同），
+        // 保留信息更全的那条（有时长、歌手不是"未知歌手"的优先）。
+        val bySize = LinkedHashMap<Long, Track>()
+        for (t in out.values) {
+            val prev = bySize[t.size]
+            if (prev == null) {
+                bySize[t.size] = t
+            } else {
+                val better = when {
+                    prev.durationMs <= 0 && t.durationMs > 0 -> t
+                    prev.artist == "未知歌手" && t.artist != "未知歌手" -> t
+                    prev.title.contains(" - ") && !t.title.contains(" - ") -> t
+                    else -> prev
+                }
+                bySize[t.size] = better
+            }
+        }
+
+        return bySize.values.sortedWith(
             compareByDescending<Track> { it.size }.thenBy { it.title }
         )
     }
