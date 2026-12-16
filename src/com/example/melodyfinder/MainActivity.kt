@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -82,6 +83,12 @@ class MainActivity : Activity() {
     private lateinit var miniPlay: android.widget.ImageView
     private lateinit var miniProgress: SeekBar
     private lateinit var miniProgressDot: View
+    private var pendingDotProgress = 0
+    private var dotRetryScheduled = false
+    private var pendingRestorePos = 0L
+    private var pendingSeekPos = 0L
+    private var pendingRestoreTitle: String? = null
+    private var pendingRestoreArtist: String? = null
     @Volatile private var barDragging = false
 
     // 导航
@@ -189,11 +196,14 @@ class MainActivity : Activity() {
             }
         }
 
+        ensureAudioPermission()
+
         PlaybackService.start(this)
         bindService(Intent(this, PlaybackService::class.java), conn, BIND_AUTO_CREATE)
 
         selectTab(0)
         startBarTicker()
+        restorePersistedState()
         // 启动时：补扫下载目录，并把已有文件登记为「已下载」（在线列表按钮才能置灰）
         downloadTreeUri?.let { tree ->
             DownloadManager.rescanFolder(this, tree)
@@ -213,18 +223,29 @@ class MainActivity : Activity() {
      */
     private fun syncProgressDot(progress0to1000: Int) {
         if (!this::miniProgressDot.isInitialized) return
+        // 记住最新进度，布局还没测量完时等 onLayout 再补
+        pendingDotProgress = progress0to1000
         val w = miniProgress.width
-        if (w <= 0) return
+        if (w <= 0) {
+            // 控件还没测量，等布局完成后再定位，否则圆点会停在默认位置
+            miniProgress.post { syncProgressDot(pendingDotProgress) }
+            return
+        }
         val dpi = resources.displayMetrics.density
         val dotW = miniProgressDot.width.takeIf { it > 0 } ?: (12 * dpi).toInt()
         val padL = miniProgress.paddingLeft
         val padR = miniProgress.paddingRight
         val p = progress0to1000.coerceIn(0, 1000) / 1000f
         val travel = (w - padL - padR - dotW).coerceAtLeast(0)
-        miniProgressDot.x = padL + travel * p
-        // 垂直：圆心对齐顶部 3dp 线条的中心
-        val lineCenter = 1.5f * dpi
-        miniProgressDot.y = lineCenter - dotW / 2f
+        // 水平用 translationX（不能改 x：layout 会把它钳回 0）
+        miniProgressDot.translationX = padL + travel * p
+
+        // 垂直：圆心必须落在 SeekBar 顶部那条 3dp 线条上。
+        // 圆点被 layout 放在 miniBar 顶部(y=0)，圆心在 dotW/2 处，
+        // 目标圆心在 lineH/2，所以向上平移 dotW/2 - lineH/2。
+        // 注意：必须用 translationY，赋给 y 的负值会被 FrameLayout 钳回 0。
+        val lineH = (3f * dpi)
+        miniProgressDot.translationY = -(dotW / 2f - lineH / 2f)
     }
 
 // ================= 导航 =================
@@ -623,12 +644,144 @@ private fun setHeaderVisible(visible: Boolean) {
             sharedNext = { main.post { playNextInList() } }
             sharedPrev = { main.post { playPrevInList() } }
             sharedDownloadCurrent = { currentSong?.let { s -> main.post { onDownloadClicked(s) } } }
+            service?.onNext = { main.post { playNextInList() } }
+            service?.onPrev = { main.post { playPrevInList() } }
+            service?.onClose = {
+                main.post {
+                    currentSong = null
+                    playing = false
+                    miniTitle.text = "未在播放"
+                    miniArtist.text = "点一首歌开始"
+                    service?.stop()
+                }
+            }
+
+            // ===== 重进 App：把 Service 里正在播放的歌恢复回来 =====
+            // Service 是常驻的，退出 Activity 后音乐仍在播放；
+            // 新 Activity 绑定后必须主动同步歌曲/状态/进度，否则界面显示"未在播放"。
+            restoreFromService()
         }
 
         override fun onServiceDisconnected(name: android.content.ComponentName?) {
             service = null; bound = false; sharedService = null
         }
     }
+
+    /**
+     * 从正在运行的服务恢复播放界面状态。
+     * 退出 App 后 Service 仍存活，重进时要把歌名/歌手/播放状态/进度都还原。
+     */
+    private fun restoreFromService() {
+        val s = service ?: return
+        val song = s.currentSong ?: return
+        currentSong = song
+        playing = s.isPlaying()
+        miniPlay.setImageResource(if (playing) R.drawable.ic_pause else R.drawable.ic_play)
+        miniTitle.text = song.title
+        val who = song.artist.ifBlank { "" }
+        val pos = s.position()
+        val dur = s.duration()
+        miniArtist.text = buildString {
+            if (who.isNotBlank()) append(who).append(" · ")
+            if (dur > 0) {
+                append(MusicSource.fmtTime(pos)).append(" / ").append(MusicSource.fmtTime(dur))
+            } else {
+                append("加载中…")
+            }
+        }
+        if (dur > 0) {
+            val pg = (pos * 1000 / dur).toInt().coerceIn(0, 1000)
+            miniProgress.progress = pg
+            // 布局可能还没测量完，等一帧再定位圆点
+            miniProgress.post { syncProgressDot(pg) }
+        }
+        songAdapter.notifyDataSetChanged()
+        // 若在线列表还没加载，至少保证当前歌在列表里能高亮
+        if (currentTab == 1) loadLocal()
+    }
+
+    /**
+     * 申请读取音频权限。没有它，MediaStore 和直接读 /storage/emulated/0 都会失败，
+     * 本地音乐列表就是空的。
+     */
+    private fun ensureAudioPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val NEED = android.Manifest.permission.READ_MEDIA_AUDIO
+            if (checkSelfPermission(NEED) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(NEED, android.Manifest.permission.POST_NOTIFICATIONS), 1001)
+            }
+        } else {
+            val NEED = android.Manifest.permission.READ_EXTERNAL_STORAGE
+            if (checkSelfPermission(NEED) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(NEED), 1001)
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1001) {
+            // 授权后重新扫描
+            if (currentTab == 1) loadLocal()
+        }
+    }
+
+    /** 保存播放状态，供清后台重启后恢复 */
+    private fun persistPlaybackState() {
+        val s = currentSong
+        val sp = getSharedPreferences("melodyfinder_state", MODE_PRIVATE)
+        if (s == null) {
+            sp.edit().clear().apply()
+            return
+        }
+        sp.edit()
+            .putString("title", s.title)
+            .putString("artist", s.artist)
+            .putString("section", "")
+            .putLong("pos", service?.position() ?: 0L)
+            .putLong("dur", service?.duration() ?: 0L)
+            .putBoolean("playing", service?.isPlaying() == true)
+            .apply()
+    }
+
+    /** 清后台重启后：把上次的歌曲放回播放条（不自动播放） */
+    private fun restorePersistedState() {
+        if (currentSong != null) return          // 已经从 Service 恢复过了
+        val sp = getSharedPreferences("melodyfinder_state", MODE_PRIVATE)
+        val title = sp.getString("title", null) ?: return
+        val artist = sp.getString("artist", "") ?: ""
+        val savedPos = sp.getLong("pos", 0L)
+        val savedDur = sp.getLong("dur", 0L)
+
+        miniTitle.text = title
+        miniArtist.text = if (artist.isNotBlank()) artist else "点击继续播放"
+        pendingRestorePos = savedPos
+        pendingRestoreTitle = title
+        pendingRestoreArtist = artist
+
+        // 关键：把恢复出来的歌设成 currentSong，
+        // 否则按播放键时 service 为 null、currentSong 也为 null，点了没反应。
+        currentSong = SongCatalog.Song(title, artist, savedDur)
+        playing = false
+        miniPlay.setImageResource(R.drawable.ic_play)
+
+        // 关键：立刻同步圆点位置，否则它停在默认位置（要等播放开始 ticker 才纠正）
+        if (savedDur > 0 && savedPos > 0) {
+            val pg = (savedPos * 1000 / savedDur).toInt().coerceIn(0, 1000)
+            miniProgress.progress = pg
+            miniProgress.post {
+                syncProgressDot(pg)
+                pendingSeekPos = savedPos      // 点播放时从上次位置继续
+            }
+        } else {
+            miniProgress.post { syncProgressDot(0) }
+        }
+        songAdapter.notifyDataSetChanged()
+    }
+
+
 
     private fun onSongPlayClicked(s: SongCatalog.Song) {
         if (currentSong?.key() == s.key()) { service?.toggle(); return }
@@ -674,6 +827,15 @@ private fun setHeaderVisible(visible: Boolean) {
             main.post {
                 miniArtist.text = "${song.artist} · $note"
                 service?.play(st, song, song.title, song.artist)
+                // 清后台重启后点播放：从上次的位置继续
+                val resume = pendingSeekPos
+                if (resume > 0) {
+                    pendingSeekPos = 0L
+                    // 等 MediaPlayer 准备好再 seek
+                    main.postDelayed({
+                        runCatching { service?.seekTo(resume) }
+                    }, 1200)
+                }
             }
         }
     }
@@ -717,7 +879,29 @@ private fun setHeaderVisible(visible: Boolean) {
     }
 
     private fun bindMiniBar() {
-        miniPlay.setOnClickListener { service?.toggle() }
+        miniPlay.setOnClickListener {
+            val song = currentSong
+            val local = currentLocal
+            val s = service
+            when {
+                // 正在播放/暂停中：直接切换
+                s != null && s.currentSong != null && song != null
+                        && s.currentSong?.title == song.title -> s.toggle()
+
+                // 有恢复出来的歌，但服务还没起来：先把服务拉起来再播
+                song != null -> {
+                    PlaybackService.start(this)
+                    playSong(song)
+                }
+
+                local != null -> {
+                    PlaybackService.start(this)
+                    playLocal(local)
+                }
+
+                else -> toast("请先选一首歌")
+            }
+        }
         findViewById<View>(R.id.miniNext).setOnClickListener { playNextInList() }
         findViewById<View>(R.id.miniPrev).setOnClickListener { playPrevInList() }
         listOf<Int>(R.id.miniTitle, R.id.miniArtist).forEach { id ->
@@ -766,7 +950,11 @@ private fun setHeaderVisible(visible: Boolean) {
                     miniProgress.progress = pg
                     syncProgressDot(pg)
                 }
-                            miniArtist.text = "${playingArtist()} · ${MusicSource.fmtTime(pos)} / ${MusicSource.fmtTime(dur)}"
+                            val who = playingArtist()
+                            miniArtist.text = if (who.isBlank())
+                                "${MusicSource.fmtTime(pos)} / ${MusicSource.fmtTime(dur)}"
+                            else
+                                "$who · ${MusicSource.fmtTime(pos)} / ${MusicSource.fmtTime(dur)}"
                         }
                         val np = s.isPlaying()
                         if (np != playing) {
@@ -820,7 +1008,7 @@ private fun setHeaderVisible(visible: Boolean) {
     private fun loadLocal() {
         tvLocalHint.text = "正在扫描本地音乐…"
         io.execute {
-            val list = LocalLibrary.scan(this, downloadTreeUri)
+            val list = LocalLibrary.scan(this, downloadTreeUri, extraDirs())
             // 本地已有的文件 = 已下载：登记后在线列表的下载按钮才能置灰
             for (item in list) {
                 DownloadManager.markDownloaded(applicationContext, item.title, item.artist, item.durationMs)
@@ -868,14 +1056,32 @@ private fun setHeaderVisible(visible: Boolean) {
             .show()
     }
 
+    /** 手动添加音乐目录（选目录而不是选文件），选中的目录会持久保存 */
     private fun addLocalMusic() {
-        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "audio/*"
-            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            )
         }
-        try { startActivityForResult(i, REQ_ADD_LOCAL) } catch (_: Exception) { toast("无法打开文件选择器") }
+        try {
+            startActivityForResult(i, REQ_ADD_LOCAL)
+        } catch (_: Exception) {
+            toast("无法打开目录选择器")
+        }
     }
+
+    /** 已添加的额外音乐目录（路径字符串） */
+    private fun extraDirs(): List<String> =
+        getSharedPreferences("melodyfinder_local", MODE_PRIVATE)
+            .getStringSet("extra_dirs", emptySet())?.toList().orEmpty()
+
+    private fun saveExtraDirs(list: List<String>) {
+        getSharedPreferences("melodyfinder_local", MODE_PRIVATE)
+            .edit().putStringSet("extra_dirs", HashSet(list)).apply()
+    }
+
+
 
     private inner class LocalAdapter : BaseAdapter() {
         override fun getCount(): Int = localSongs.size
@@ -929,13 +1135,33 @@ private fun setHeaderVisible(visible: Boolean) {
             delIcon.setColorFilter(0xFF8B919C.toInt())
             delBtn.isEnabled = true
             delBtn.setOnClickListener {
+                // 勾选框：是否同时删除源文件
+                val box = android.widget.CheckBox(this@MainActivity).apply {
+                    text = "同时删除源文件"
+                    setTextColor(0xFFE9E9EE.toInt())
+                    setButtonTintList(
+                        android.content.res.ColorStateList.valueOf(0xFFC8F03C.toInt())
+                    )
+                    val pad = (20 * resources.displayMetrics.density).toInt()
+                    setPadding(pad, pad / 2, pad, pad / 2)
+                }
+                val wrap = android.widget.FrameLayout(this@MainActivity).apply {
+                    addView(box)
+                }
                 AlertDialog.Builder(this@MainActivity)
-                    .setMessage("删除「${t.title}」？")
+                    .setTitle("删除「${t.title}」？")
+                    .setView(wrap)
                     .setPositiveButton("删除") { _, _ ->
+                        val deleteSource = box.isChecked
                         io.execute {
-                            val ok = LocalLibrary.delete(this@MainActivity, t)
+                            var ok = true
+                            if (deleteSource) {
+                                ok = LocalLibrary.delete(this@MainActivity, t)
+                            }
+                            // 无论删不删源文件，都从「已下载」记录里移除
+                            DownloadManager.forgetSong(t.title, t.artist)
                             main.post {
-                                toast(if (ok) "已删除" else "删除失败")
+                                toast(if (ok) "已处理" else "删除失败")
                                 loadLocal()
                             }
                         }
@@ -1000,6 +1226,28 @@ private fun setHeaderVisible(visible: Boolean) {
             toast("下载位置已设置")
         }
         if (requestCode == REQ_ADD_LOCAL && resultCode == RESULT_OK) {
+            // 选择的是目录：把路径加进可扫描列表并持久化
+            val u = data?.data
+            if (u != null) {
+                runCatching {
+                    contentResolver.takePersistableUriPermission(
+                        u, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+                val path = treeToPath(u)
+                if (path == null) {
+                    toast("只支持手机内部存储的目录")
+                } else {
+                    val cur = extraDirs().toMutableList()
+                    if (cur.contains(path)) {
+                        toast("该目录已添加")
+                    } else {
+                        cur.add(path)
+                        saveExtraDirs(cur)
+                        toast("已添加：$path")
+                    }
+                }
+            }
             loadLocal()
             toast("已刷新本地音乐")
         }
@@ -1044,6 +1292,21 @@ private fun setHeaderVisible(visible: Boolean) {
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+
+    override fun onResume() {
+        super.onResume()
+        // App 回到前台：隐藏通知栏控制器
+        service?.hideControlNotification()
+        // 重新同步一次播放状态（可能刚在通知栏里切换过）
+        restoreFromService()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        persistPlaybackState()
+        // App 退到后台：显示通知栏控制器
+        service?.showControlNotification()
+    }
 
     override fun onDestroy() {
         barTickerStopped = true
