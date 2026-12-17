@@ -420,15 +420,66 @@ object MusicSource {
                 if (firstErr == null) firstErr = e
             }
         }
+        android.util.Log.i(
+            "MelodySrc",
+            "match '${song.title}' / '${song.artist}' want=${song.durationMs}ms pool=${pool.size} " +
+            "err=${firstErr?.message}"
+        )
         if (pool.isEmpty()) throw IOException(firstErr?.message ?: "没有匹配到音源")
 
-        val good = pool.filter { !looksLikeCompilation(it.title) }
+        // 先过滤掉不可能播放或不可能是单曲的候选：
+        //  - B 站「课程」(/cheese/play/) 是付费内容，解析不到音频
+        //  - 合集/教学/翻唱/伴奏 不是原曲
+        //  - 时长未知(dur=0)的候选必须排在有时长的后面，否则会被当成"完全匹配"
+        // 强校验：标题里必须同时出现「歌名」和「歌手」。
+        // B 站同一首歌有几十个视频（现场版、翻唱、录音棚版、MAD…），
+        // 光靠时长接近很容易匹配到别的版本甚至别的歌。
+        fun norm(s: String) = s.lowercase()
+            .replace(Regex("[\\s\\p{Punct}《》【】（）()\\[\\]·、,，.。!！?？]"), "")
+        val wantTitle = norm(song.title)
+        val wantArtist = norm(song.artist.split('/', '、', '&', ',', '，').firstOrNull() ?: song.artist)
+
+        val strong = pool.filter {
+            !it.webpageUrl.contains("/cheese/") && !looksLikeCompilation(it.title)
+        }.filter {
+            val nt = norm(it.title)
+            val hasTitle = wantTitle.isNotBlank() && nt.contains(wantTitle)
+            val hasArtist = wantArtist.isBlank() || nt.contains(wantArtist)
+            hasTitle && hasArtist
+        }
+
+        // 严格匹配一个都没有时，退一步只要求歌名匹配（歌手名可能写法不同）
+        val byTitleOnly = pool.filter {
+            !it.webpageUrl.contains("/cheese/") && !looksLikeCompilation(it.title)
+        }.filter {
+            wantTitle.isNotBlank() && norm(it.title).contains(wantTitle)
+        }
+
+        val candidates = strong.ifEmpty { byTitleOnly }
+        android.util.Log.i(
+            "MelodySrc",
+            "  strict: pool=${pool.size} strong=${strong.size} byTitle=${byTitleOnly.size}"
+        )
+        val known = candidates.filter { it.durationMs > 0 }
+        val unknown = candidates.filter { it.durationMs <= 0 }
+
+        val good = known
             .map { it to durationDiff(it, song.durationMs) }
             .filter { (_, diff) -> song.durationMs <= 0 || diff <= maxDiffMs }
             .sortedBy { it.second }
             .map { it.first }
+
+        // 有时长的都已排除的话，才退回「时长未知」的候选
+        val fallbackUnknown = unknown
         // 时长对不上时放宽：只排除合集，按原顺序给结果
-        return if (good.isNotEmpty()) good else pool.filter { !looksLikeCompilation(it.title) }.ifEmpty { pool }
+        val result = if (good.isNotEmpty()) good
+        else fallbackUnknown.ifEmpty { pool.filter { !it.webpageUrl.contains("/cheese/") }.ifEmpty { pool } }
+        android.util.Log.i(
+            "MelodySrc",
+            "  -> result=${result.size} first='${result.firstOrNull()?.title}' " +
+                    "dur=${result.firstOrNull()?.durationMs} url=${result.firstOrNull()?.webpageUrl}"
+        )
+        return result
     }
 
     private fun durationDiff(t: Track, wantMs: Long): Long =
@@ -453,8 +504,19 @@ object MusicSource {
 
     private fun looksLikeCompilation(title: String): Boolean {
         val t = title
-        val bad = listOf("合集", "歌单", "精选", "TOP", "top100", "100首", "50首", "200首", "300首",
-            "首歌曲", "首热门", "串烧", "车载", "分P", "小时", "全辑", "专辑全")
+        val bad = listOf(
+            // 合集类
+            "合集", "歌单", "精选", "TOP", "top100", "100首", "50首", "200首", "300首",
+            "首歌曲", "首热门", "串烧", "车载", "分P", "小时", "全辑", "专辑全",
+            // 教学/课程类（B 站课程视频解析不到音频）
+            "教学", "教程", "保姆级", "课程", "讲解", "赏析", "解析", "扒带", "扒谱",
+            "钢琴版", "吉他版", "谱", "示范", "翻弹",
+            // 非原曲
+            "伴奏", "消音", "纯音乐", "instrumental", "karaoke", "翻唱", "cover",
+            "dj版", "remix", "混音", "加速版", "慢速版", "0.8x", "1.2x",
+            // 视频类
+            "MV", "mv版", "花絮", "采访", "reaction", "反应",
+        )
         return bad.any { t.contains(it, ignoreCase = true) }
     }
 
@@ -561,21 +623,70 @@ object MusicSource {
     /** 解析 LRC 成 (时间ms, 文本)。 */
     fun parseLrc(raw: String): List<Pair<Long, String>> {
         val out = ArrayList<Pair<Long, String>>()
-        val re = Regex("""\[(\d{1,2}):(\d{1,2})(?:[.:](\d{1,3}))?](.*)""")
+        // 一个方括号里可能有多个时间戳：[00:12.00][01:30.00]歌词
+        val tagRe = Regex("""\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?]""")
         for (line in raw.lineSequence()) {
-            val m = re.find(line) ?: continue
-            val min = m.groupValues[1].toLongOrNull() ?: continue
-            val sec = m.groupValues[2].toLongOrNull() ?: continue
-            val fracRaw = m.groupValues[3]
-            val frac = if (fracRaw.isEmpty()) 0L else {
-                val n = fracRaw.toLongOrNull() ?: 0L
-                if (fracRaw.length == 2) n * 10 else n
+            val tags = tagRe.findAll(line).toList()
+            if (tags.isEmpty()) continue
+            val text = line.substring(tags.last().range.last + 1).trim()
+            if (text.isEmpty()) continue
+            // 去掉「作词：」「作曲：」「编曲：」「制作人：」这类信息行。
+            // 它们常和第一句歌词用同一个时间戳，会导致两行同时高亮。
+            if (isMetaLine(text)) continue
+            // 过滤 [ti:][ar:] 这类元信息（它们没有冒号后的两位秒数，已被正则排除）
+            for (t in tags) {
+                val min = t.groupValues[1].toLongOrNull() ?: continue
+                val sec = t.groupValues[2].toLongOrNull() ?: continue
+                val frac = fracToMs(t.groupValues[3])
+                out.add((min * 60000 + sec * 1000 + frac) to text)
             }
-            val text = m.groupValues[4].trim()
-            if (text.isNotEmpty()) out.add((min * 60000 + sec * 1000 + frac) to text)
         }
         out.sortBy { it.first }
+        // 诊断：行数 + 首尾时间戳，确认时间轴是否正常
+        if (out.isNotEmpty()) {
+            android.util.Log.i(
+                "MelodyLrc",
+                "parseLrc: ${out.size} lines, first=${out.first().first}ms '${out.first().second.take(12)}', " +
+                        "last=${out.last().first}ms, zeroTime=${out.count { it.first == 0L }}"
+            )
+        } else {
+            android.util.Log.w("MelodyLrc", "parseLrc: 0 lines!")
+        }
         return out
+    }
+
+    /** 判断是不是「作词：xxx」「作曲：xxx」这类非歌词行。 */
+    private fun isMetaLine(text: String): Boolean {
+        val t = text.trim()
+        val prefixes = listOf(
+            "作词", "作曲", "编曲", "制作人", "出品", "监制", "录音", "混音", "母带",
+            "吉他", "贝斯", "鼓", "键盘", "和声", "弦乐", "统筹", "企划", "策划",
+            "发行", "OP", "SP", "词：", "曲：", "原唱", "翻唱自",
+        )
+        // 形如「作词：小寒」「词：小寒」「编曲 : 黄雨勋」
+        for (p in prefixes) {
+            if (t.startsWith(p, ignoreCase = true) &&
+                (t.contains("：") || t.contains(":") || t.contains(" "))
+            ) return true
+        }
+        // 纯英文的 staff 列表
+        val low = t.lowercase()
+        if (low.startsWith("lyrics by") || low.startsWith("composed by") ||
+            low.startsWith("arranged by") || low.startsWith("produced by")
+        ) return true
+        return false
+    }
+
+    /** 把 LRC 的小数秒部分换算成毫秒：支持 1/2/3 位。 */
+    private fun fracToMs(s: String): Long {
+        if (s.isEmpty()) return 0L
+        val n = s.toLongOrNull() ?: return 0L
+        return when (s.length) {
+            1 -> n * 100          // .5   -> 500ms
+            2 -> n * 10           // .50  -> 500ms
+            3 -> n                // .500 -> 500ms
+            else -> n             // 异常长度，按毫秒直接用
+        }
     }
 
     /** 时长格式化 mm:ss。 */
