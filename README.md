@@ -142,6 +142,114 @@ if (w <= 0) {
 
 只恢复文字、不恢复进度和圆点，同样会出现"圆点停在最左端"。
 
+## 播放状态恢复与通知栏控制
+
+### 完整恢复播放上下文
+
+清后台重启后要完整还原，光存歌名不够。当前保存并恢复**五个要素**：
+
+```kotlin
+e.putString("title", s.title)           // 歌曲
+e.putLong("pos", service?.position())   // 播放进度
+e.putString("section", sec?.id)         // 榜单 id（qq26 = 热歌榜）
+e.putInt("index", idx)                  // 在列表中的位置
+e.putString("list", JSON数组)            // 列表快照（最多 200 首）
+```
+
+恢复日志示例：
+```
+restore: title=谢谢一辈子 idx=2 pos=79272 section=qq26 list=100
+```
+
+**为什么必须存列表快照**：只存歌名的话，恢复后 `songs` 列表是空的，
+「下一首 / 上一首」找不到相邻歌曲，播完就停了。
+
+### 通知栏控制器的显示时机
+
+| 场景 | 控制器的状态 |
+|---|---|
+| App 在前台 | 不显示 |
+| 按 Home 回桌面 | 显示当前歌曲 |
+| 清后台后重启 | 显示上次那首歌（暂停态）|
+
+实现要点：
+
+1. **`notifyState()` 必须检查 `appVisible`**，否则播放状态一变就强制显示通知
+2. **前台服务的通知不能用 `nm.cancel()` 取消**，必须 `stopForeground(true)`
+3. **`onStartCommand` 里也要尊重 `appVisible`**，否则刚停掉又被 `startForeground` 恢复
+4. 绑定是异步的，`onResume` 里 `service` 可能还是 null → 用 `PlaybackService.instance` 兜底，并在 300ms 后重试一次
+
+### 通知栏按钮与 App 内按钮共用一套逻辑
+
+```kotlin
+private fun doPlayToggle() {
+    val s = service
+    when {
+        // 服务里已有这首歌：直接切播放/暂停
+        s?.currentSong != null && s.currentSong?.title == song?.title -> s.toggle()
+        // 有歌但播放器没建（清后台重启）：拉起服务并续播
+        song != null -> { PlaybackService.start(this); playSong(song) }
+        else -> toast("请先选一首歌")
+    }
+}
+```
+
+App 内播放按钮和通知栏播放按钮都走这个入口，保证行为一致。
+通知栏在 Activity 不存在时会拉起 App 并带上 `EXTRA_PLAY_FROM_NOTIFICATION`。
+
+---
+
+## 歌曲缓存
+
+### 修复：原来根本没有缓存
+
+```kotlin
+// 修复前：每播一首就把整个缓存目录清空
+base.listFiles()?.forEach { old -> old.deleteRecursively() }
+```
+
+### 现在的机制
+
+- 每首歌存一个文件：`歌名_URL哈希.m4a`（哈希避免同名歌曲互相覆盖）
+- 命中缓存直接播放，不再下载
+- 下载先写 `.tmp` 再原子重命名，避免半截文件
+- 小于 64KB 视为失败丢弃
+
+### 7 天自动清理（基于最后播放时间）
+
+```kotlin
+val deadline = now - 7 * 24 * 3600 * 1000
+base.listFiles()?.forEach { f ->
+    if (f.lastModified() < deadline) f.delete()
+}
+```
+
+每次命中缓存都会 `setLastModified(now)` 刷新时间戳，
+所以**只要 7 天内播放过就保留**，不是按创建时间算。
+
+---
+
+## 搜索历史
+
+- 点击搜索框展开，最多 10 条，去重、最新置顶
+- **输入时实时过滤**：只显示包含关键词的历史，命中的提到最前面
+- **命中部分高亮**：用 `SpannableString` + `ForegroundColorSpan` 染成主题绿
+- **每条右侧有独立删除叉**
+- **点历史只填入搜索框，不自动搜索**
+- 点击搜索框以外的任何区域收起
+- 返回首页自动清空输入框
+
+---
+
+## 其他细节
+
+- **播放器页（歌词页）保持屏幕常亮**，其他页面沿用系统息屏时间
+- **全局按键动画**：递归遍历 View 树给所有 clickable 控件加按压缩放（0.94 → 1.0）
+  - 跳过已有自定义 `OnTouchListener` 的控件（用反射检测，避免覆盖）
+- **搜索框一键清除**：`FrameLayout` 包住 EditText，X 叠在右侧，有内容才显示
+
+---
+
 ### 其他坑
 
 - **B 站 412 风控**：先调 `api.bilibili.com/x/frontend/finger/spi` 拿 buvid3/buvid4
