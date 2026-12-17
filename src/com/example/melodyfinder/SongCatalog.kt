@@ -192,16 +192,29 @@ object SongCatalog {
      * 在线搜索：把用户输入当歌名/歌手，先用 QQ 音乐搜出规范歌曲，再落到「歌名+歌手」。
      * 这样搜到的结果同样是规范歌名歌手，而不是 B 站的视频标题。
      */
-    fun searchOnline(query: String): List<Song> {
+    /**
+     * 在线搜索：把用户输入当歌名/歌手，先用 QQ 音乐搜出规范歌曲，再落到「歌名+歌手」。
+     *
+     * QQ 音乐搜索接口每页最多 30 条（n=30），搜歌手时一页远远不够（周杰伦有几百首），
+     * 所以这里按页拉取，直到凑够 want 首或没有更多结果。
+     */
+    fun searchOnline(query: String, want: Int = 120): List<Song> {
         val q = query.trim()
         if (q.isBlank()) return emptyList()
-        val url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp" +
-                "?p=1&n=30&w=" + enc(q) + "&format=json&cr=1&new_json=1"
-        val out = ArrayList<Song>()
-        try {
-            val json = JSONObject(get(url, "https://y.qq.com/"))
-            val list = json.optJSONObject("data")?.optJSONObject("song")?.optJSONArray("list")
-            if (list != null) {
+        val out = LinkedHashMap<String, Song>()     // key = 歌名|歌手，天然去重
+        val pageSize = 30
+        val maxPages = ((want + pageSize - 1) / pageSize).coerceIn(1, 8)
+        var lastErr: Exception? = null
+
+        for (page in 1..maxPages) {
+            if (out.size >= want) break
+            val url = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp" +
+                    "?p=$page&n=$pageSize&w=" + enc(q) + "&format=json&cr=1&new_json=1"
+            try {
+                val json = JSONObject(get(url, "https://y.qq.com/"))
+                val songObj = json.optJSONObject("data")?.optJSONObject("song")
+                val list = songObj?.optJSONArray("list") ?: break
+                if (list.length() == 0) break
                 for (i in 0 until list.length()) {
                     val s = list.optJSONObject(i) ?: continue
                     val name = s.optString("title").ifBlank { s.optString("songname") }.trim()
@@ -216,23 +229,31 @@ object SongCatalog {
                             sb.append(n)
                         }
                     }
-                    out.add(
-                        Song(
-                            title = cleanTitle(name),
-                            artist = sb.toString().ifBlank { "未知歌手" },
-                            durationMs = s.optInt("interval", 0).toLong() * 1000L,
-                            album = s.optJSONObject("album")?.optString("name").orEmpty(),
-                            chart = "search",
-                        )
+                    val title = cleanTitle(name)
+                    val artist = sb.toString().ifBlank { "未知歌手" }
+                    val key = title + "|" + artist
+                    if (out.containsKey(key)) continue
+                    out[key] = Song(
+                        title = title,
+                        artist = artist,
+                        durationMs = s.optInt("interval", 0).toLong() * 1000L,
+                        album = s.optJSONObject("album")?.optString("name").orEmpty(),
+                        chart = "search",
                     )
                 }
+                // 这一页没带来新歌就停止，避免无意义翻页
+                if (list.length() < pageSize) break
+            } catch (e: Exception) {
+                lastErr = e
+                if (out.isEmpty()) throw IOException("搜索失败：${e.message}")
+                break
             }
-        } catch (e: Exception) {
-            throw IOException("搜索失败：${e.message}")
         }
-        // 去重
-        return out.distinctBy { it.title + "|" + it.artist }
+        if (out.isEmpty() && lastErr != null) throw IOException("搜索失败：${lastErr.message}")
+        return out.values.toList()
     }
+
+
 
     fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 }
