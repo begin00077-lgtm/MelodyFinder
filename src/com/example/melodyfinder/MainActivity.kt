@@ -82,11 +82,19 @@ class MainActivity : Activity() {
     private lateinit var miniArtist: TextView
     private lateinit var miniPlay: android.widget.ImageView
     private lateinit var miniProgress: SeekBar
+    private lateinit var edtSearch: EditText
+    private lateinit var btnClearQuery: View
+    private lateinit var historyBox: LinearLayout
+    private lateinit var btnClearHistory: View
+    /** 搜索历史（最新的在前，最多 10 条） */
+    private val searchHistory = ArrayList<String>()
     private lateinit var miniProgressDot: View
     private var pendingDotProgress = 0
     private var dotRetryScheduled = false
     private var pendingRestorePos = 0L
     private var pendingSeekPos = 0L
+    /** 恢复/续播期间锁住进度条，避免先从 0 跳一下再回到原位 */
+    private var progressLocked = false
     private var pendingRestoreTitle: String? = null
     private var pendingRestoreArtist: String? = null
     @Volatile private var barDragging = false
@@ -118,6 +126,7 @@ class MainActivity : Activity() {
     private val downloadProgress = ConcurrentHashMap<String, Int>()
 
     companion object {
+        const val EXTRA_PLAY_FROM_NOTIFICATION = "play_from_notification"
         private const val REQ_FOLDER = 3001
         private const val REQ_ADD_LOCAL = 3002
         private const val PREFS = "melodyfinder"
@@ -158,6 +167,56 @@ class MainActivity : Activity() {
         miniTitle = findViewById(R.id.miniTitle)
         miniArtist = findViewById(R.id.miniArtist)
         miniPlay = findViewById(R.id.miniPlay)
+        edtSearch = findViewById(R.id.edtSearch)
+        historyBox = findViewById(R.id.boxSearchHistory)
+        btnClearHistory = findViewById(R.id.btnClearHistory)
+        loadSearchHistory()
+        btnClearQuery = findViewById(R.id.btnClearQuery)
+        btnClearQuery.setOnClickListener {
+            edtSearch.setText("")
+            btnClearQuery.visibility = View.GONE
+            hideSearchHistory()
+            edtSearch.requestFocus()
+        }
+        edtSearch.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                btnClearQuery.visibility =
+                    if (s.isNullOrEmpty()) View.GONE else View.VISIBLE
+                // 输入时实时过滤历史（命中提到第一行并高亮）
+                if (searchHistory.isNotEmpty()) {
+                    showSearchHistory(s?.toString().orEmpty())
+                }
+            }
+        })
+        // 点击搜索框以外的任何地方，收起历史
+        findViewById<View>(android.R.id.content).setOnTouchListener { _, e ->
+            if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                val loc = IntArray(2)
+                edtSearch.getLocationOnScreen(loc)
+                val x = e.rawX
+                val y = e.rawY
+                val inSearch = x >= loc[0] && x <= loc[0] + edtSearch.width &&
+                        y >= loc[1] && y <= loc[1] + edtSearch.height
+                if (!inSearch) hideSearchHistory()
+            }
+            false
+        }
+        edtSearch.setOnClickListener { if (searchHistory.isNotEmpty()) showSearchHistory(edtSearch.text.toString()) }
+        edtSearch.setOnFocusChangeListener { _, has ->
+            if (has) {
+                if (searchHistory.isNotEmpty()) showSearchHistory()
+            } else {
+                // 延迟隐藏，避免点击历史项时因为先失焦而把列表收起来
+                main.postDelayed({ hideSearchHistory() }, 250)
+            }
+        }
+        btnClearHistory.setOnClickListener {
+            searchHistory.clear()
+            saveSearchHistory()
+            hideSearchHistory()
+        }
         miniProgress = findViewById(R.id.miniProgress)
         miniProgressDot = findViewById(R.id.miniProgressDot)
         tvFolder = findViewById(R.id.tvFolder)
@@ -203,6 +262,8 @@ class MainActivity : Activity() {
 
         selectTab(0)
         startBarTicker()
+        // 全局按键动画
+        main.post { runCatching { attachPressAnimation(window.decorView) } }
         restorePersistedState()
         // 启动时：补扫下载目录，并把已有文件登记为「已下载」（在线列表按钮才能置灰）
         downloadTreeUri?.let { tree ->
@@ -328,10 +389,202 @@ private fun setHeaderVisible(visible: Boolean) {
             tvPageSub.text = ""
             onlineSubState = SubState.HOME
             exitOnlineSelectMode()
+            // 返回首页时清空搜索框
+            edtSearch.setText("")
+            btnClearQuery.visibility = View.GONE
+            hideSearchHistory()
         }
     }
 
     // ================= 在线歌曲：首页 =================
+
+    // ================= 按键动画 =================
+
+    /**
+     * 给所有可点击控件加按压缩放反馈。
+     * 递归遍历 View 树，对 clickable 的 View 加 OnTouchListener：
+     * 按下缩小到 0.94，抬起/取消恢复，并保留原有 OnClickListener。
+     */
+    private fun attachPressAnimation(root: View) {
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                attachPressAnimation(root.getChildAt(i))
+            }
+        }
+        if (!root.isClickable) return
+        if (root.tag == "press_anim") return
+        root.tag = "press_anim"
+
+        root.setOnTouchListener { v, e ->
+            when (e.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    v.animate().scaleX(0.94f).scaleY(0.94f).setDuration(80).start()
+                }
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+                }
+            }
+            // 返回 false：不拦截，让原本的 click 逻辑照常执行
+            false
+        }
+    }
+
+    /** 反射读取 View 是否已设置 OnTouchListener（公开 API 查不到） */
+    private fun hasTouchListener(v: View): Boolean = try {
+        val f = View::class.java.getDeclaredField("mListenerInfo")
+        f.isAccessible = true
+        val info = f.get(v) ?: return false
+        val g = info.javaClass.getDeclaredField("mOnTouchListener")
+        g.isAccessible = true
+        g.get(info) != null
+    } catch (_: Throwable) {
+        false
+    }
+
+    // ================= 搜索历史 =================
+
+    private fun historyPrefs() =
+        getSharedPreferences("melodyfinder_history", MODE_PRIVATE)
+
+    private fun loadSearchHistory() {
+        searchHistory.clear()
+        val raw = historyPrefs().getString("list", "") ?: ""
+        if (raw.isNotBlank()) {
+            searchHistory.addAll(raw.split("\u0001").filter { it.isNotBlank() })
+        }
+    }
+
+    private fun saveSearchHistory() {
+        historyPrefs().edit()
+            .putString("list", searchHistory.joinToString("\u0001"))
+            .apply()
+    }
+
+    /** 记录一次搜索（去重、置顶、最多 10 条） */
+    private fun addToHistory(q: String) {
+        val t = q.trim()
+        if (t.isBlank()) return
+        searchHistory.removeAll { it.equals(t, ignoreCase = true) }
+        searchHistory.add(0, t)
+        while (searchHistory.size > 10) searchHistory.removeAt(searchHistory.size - 1)
+        saveSearchHistory()
+    }
+
+    /** 显示历史下拉框 */
+    /**
+     * 显示搜索历史下拉。
+     *
+     * @param query 当前输入。非空时：
+     *   - 只保留「包含该关键词」的历史
+     *   - 命中的排到最前面
+     *   - 命中的那段文字高亮成主题色
+     */
+    private fun showSearchHistory(query: String = "") {
+        historyBox.removeAllViews()
+        if (searchHistory.isEmpty()) {
+            hideSearchHistory()
+            return
+        }
+
+        val q = query.trim()
+        // 过滤 + 排序：命中的提到前面
+        val matched = ArrayList<String>()
+        val others = ArrayList<String>()
+        for (h in searchHistory) {
+            if (q.isBlank() || h.contains(q, ignoreCase = true)) matched.add(h)
+            else others.add(h)
+        }
+        if (q.isNotBlank() && matched.isEmpty()) {
+            hideSearchHistory()
+            return
+        }
+        val shown = if (q.isBlank()) searchHistory.toList() else matched
+
+        val dpi = resources.displayMetrics.density
+        val padH = (14 * dpi).toInt()
+        val padV = (10 * dpi).toInt()
+        val accent = 0xFFC8F03C.toInt()
+
+        for (item in shown) {
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = android.view.Gravity.CENTER_VERTICAL
+            row.isClickable = true
+
+            // 放大镜 + 文字
+            val icon = TextView(this)
+            icon.text = "🔍"
+            icon.textSize = 12f
+            icon.setPadding(padH, 0, (6 * dpi).toInt(), 0)
+            row.addView(icon)
+
+            val tv = TextView(this)
+            tv.textSize = 14f
+            tv.maxLines = 1
+            tv.ellipsize = android.text.TextUtils.TruncateAt.END
+            tv.setPadding(0, padV, padH, padV)
+            // 高亮：命中部分用主题色，其余普通色
+            if (q.isNotBlank()) {
+                val sp = android.text.SpannableString(item)
+                var idx = item.indexOf(q, ignoreCase = true)
+                while (idx >= 0) {
+                    sp.setSpan(
+                        android.text.style.ForegroundColorSpan(accent),
+                        idx, idx + q.length,
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                    idx = item.indexOf(q, idx + q.length, ignoreCase = true)
+                }
+                tv.text = sp
+                tv.setTextColor(0xFFE9E9EE.toInt())
+            } else {
+                tv.text = item
+                tv.setTextColor(0xFFE9E9EE.toInt())
+            }
+            row.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+            // 单条删除叉
+            val del = android.widget.ImageView(this)
+            del.setImageResource(R.drawable.ic_delete)
+            del.setColorFilter(0xFF6B717C.toInt())
+            del.scaleType = android.widget.ImageView.ScaleType.CENTER
+            del.setPadding((10 * dpi).toInt(), (10 * dpi).toInt(), (10 * dpi).toInt(), (10 * dpi).toInt())
+            del.isClickable = true
+            val dlp = LinearLayout.LayoutParams((40 * dpi).toInt(), (40 * dpi).toInt())
+            dlp.rightMargin = (6 * dpi).toInt()
+            row.addView(del, dlp)
+
+            // 点整行：只填入，不搜索
+            row.setOnClickListener {
+                edtSearch.setText(item)
+                edtSearch.setSelection(item.length)
+                btnClearQuery.visibility = View.VISIBLE
+                hideSearchHistory()
+                // 光标留在输入框，等用户点「搜索」
+                edtSearch.requestFocus()
+            }
+
+            // 点叉：删这一条
+            del.setOnClickListener {
+                searchHistory.remove(item)
+                saveSearchHistory()
+                if (searchHistory.isEmpty()) hideSearchHistory()
+                else showSearchHistory(edtSearch.text.toString())
+            }
+
+            historyBox.addView(row)
+        }
+        historyBox.visibility = View.VISIBLE
+        btnClearHistory.visibility = if (q.isBlank()) View.VISIBLE else View.GONE
+    }
+
+
+
+    private fun hideSearchHistory() {
+        historyBox.visibility = View.GONE
+        btnClearHistory.visibility = View.GONE
+    }
 
     private fun buildSections() {
         val box = findViewById<LinearLayout>(R.id.boxSections)
@@ -400,6 +653,9 @@ private fun setHeaderVisible(visible: Boolean) {
         val edt = findViewById<EditText>(R.id.edtSearch)
         val q = edt.text.toString().trim()
         if (q.isBlank()) { toast("请输入歌名或歌手"); return }
+        // 记录搜索历史 + 收起下拉
+        addToHistory(q)
+        hideSearchHistory()
         // 切到列表页
         pageOnlineHome.visibility = View.GONE
         pageOnlineList.visibility = View.VISIBLE
@@ -554,7 +810,11 @@ private fun setHeaderVisible(visible: Boolean) {
             v.findViewById<TextView>(R.id.tvArtist).text =
                 if (s.album.isNotBlank()) "${s.artist} · ${s.album}" else s.artist
 
-            val isCurrent = playingTitle() == s.title
+            // 必须同时比对歌名和歌手：榜单里有大量同名不同歌手的歌
+            // （例如多条 "Deja Vu"），只比歌名会让它们同时显示成"正在播放"。
+            val isCurrent = currentSong?.let {
+                it.title == s.title && it.artist == s.artist
+            } == true
             v.findViewById<TextView>(R.id.tvTitle).setTextColor(
                 if (isCurrent) 0xFFC8F03C.toInt() else 0xFFF1F1F5.toInt()
             )
@@ -575,6 +835,18 @@ private fun setHeaderVisible(visible: Boolean) {
                 icon.setImageResource(if (isCurrent && playing) R.drawable.ic_pause else R.drawable.ic_play)
                 icon.setColorFilter(if (isCurrent) 0xFFC8F03C.toInt() else 0xFFE9E9EE.toInt())
                 icon.setOnClickListener { onSongPlayClicked(s) }
+                icon.setOnTouchListener { v, e ->
+                    // 防止 ListView 把触摸事件吃掉
+                    if (e.action == android.view.MotionEvent.ACTION_DOWN) {
+                        v.isPressed = true
+                    } else if (e.action == android.view.MotionEvent.ACTION_UP) {
+                        v.isPressed = false
+                        v.performClick()
+                    } else if (e.action == android.view.MotionEvent.ACTION_CANCEL) {
+                        v.isPressed = false
+                    }
+                    true
+                }
             }
 
             val btnDl = v.findViewById<View>(R.id.btnDownload)
@@ -644,6 +916,17 @@ private fun setHeaderVisible(visible: Boolean) {
             sharedNext = { main.post { playNextInList() } }
             sharedPrev = { main.post { playPrevInList() } }
             sharedDownloadCurrent = { currentSong?.let { s -> main.post { onDownloadClicked(s) } } }
+            // 通知栏播放键：MediaPlayer 不存在时由 Activity 重新加载并续播
+            service?.onRestartPlayback = {
+                main.post {
+                    val s = currentSong
+                    if (s != null) {
+                        android.util.Log.i("MelodyFind", "notification play -> restart, resume=$pendingSeekPos")
+                        progressLocked = true
+                        playSong(s)
+                    }
+                }
+            }
             service?.onNext = { main.post { playNextInList() } }
             service?.onPrev = { main.post { playPrevInList() } }
             service?.onClose = {
@@ -729,59 +1012,177 @@ private fun setHeaderVisible(visible: Boolean) {
     }
 
     /** 保存播放状态，供清后台重启后恢复 */
+    /**
+     * 保存播放状态，供清后台重启后完整恢复。
+     *
+     * 必须保存的东西：
+     *  - 当前歌曲
+     *  - 播放进度
+     *  - 所在榜单 id（不然恢复后不知道"下一首"是谁）
+     *  - 当前播放列表快照（恢复时立刻就能续播，不用等网络拉榜单）
+     */
     private fun persistPlaybackState() {
-        val s = currentSong
         val sp = getSharedPreferences("melodyfinder_state", MODE_PRIVATE)
+        val s = currentSong
         if (s == null) {
             sp.edit().clear().apply()
             return
         }
-        sp.edit()
-            .putString("title", s.title)
-            .putString("artist", s.artist)
-            .putString("section", "")
-            .putLong("pos", service?.position() ?: 0L)
-            .putLong("dur", service?.duration() ?: 0L)
-            .putBoolean("playing", service?.isPlaying() == true)
-            .apply()
+        val e = sp.edit()
+        e.putString("title", s.title)
+        e.putString("artist", s.artist)
+        e.putLong("songDur", s.durationMs)
+        e.putLong("pos", service?.position() ?: 0L)
+        e.putLong("dur", service?.duration() ?: 0L)
+        e.putBoolean("playing", service?.isPlaying() == true)
+
+        // 榜单上下文
+        val sec = currentSection
+        e.putString("section", sec?.id ?: "")
+        e.putInt("mode", onlineMode.ordinal)
+        // 当前歌在歌曲列表里的位置
+        val idx = songs.indexOfFirst { it.title == s.title && it.artist == s.artist }
+        e.putInt("index", idx)
+
+        // 歌曲列表快照（最多存 200 首，防止 SP 过大）
+        runCatching {
+            val arr = org.json.JSONArray()
+            for (song in songs.take(200)) {
+                val o = org.json.JSONObject()
+                o.put("t", song.title)
+                o.put("a", song.artist)
+                o.put("d", song.durationMs)
+                o.put("al", song.album)
+                arr.put(o)
+            }
+            e.putString("list", arr.toString())
+        }
+        e.apply()
     }
 
+
+
     /** 清后台重启后：把上次的歌曲放回播放条（不自动播放） */
+    /**
+     * 清后台重启后恢复完整的播放上下文：
+     * 歌曲 / 进度 / 所在榜单 / 播放列表，保证恢复后点播放能续播、播完能自动下一首。
+     */
     private fun restorePersistedState() {
         if (currentSong != null) return          // 已经从 Service 恢复过了
         val sp = getSharedPreferences("melodyfinder_state", MODE_PRIVATE)
         val title = sp.getString("title", null) ?: return
         val artist = sp.getString("artist", "") ?: ""
+        val songDur = sp.getLong("songDur", 0L)
         val savedPos = sp.getLong("pos", 0L)
         val savedDur = sp.getLong("dur", 0L)
+        val wasPlaying = sp.getBoolean("playing", false)
+        val sectionId = sp.getString("section", "") ?: ""
+        val savedIndex = sp.getInt("index", -1)
 
+        // ---- 1) 恢复歌曲列表 + 榜单上下文 ----
+        runCatching {
+            val listJson = sp.getString("list", null)
+            if (!listJson.isNullOrBlank()) {
+                val arr = org.json.JSONArray(listJson)
+                val restored = ArrayList<SongCatalog.Song>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    restored.add(
+                        SongCatalog.Song(
+                            title = o.optString("t"),
+                            artist = o.optString("a"),
+                            durationMs = o.optLong("d", 0L),
+                            album = o.optString("al", ""),
+                            chart = if (sectionId.isNotBlank()) sectionId else "search",
+                        )
+                    )
+                }
+                if (restored.isNotEmpty()) {
+                    songs.clear()
+                    songs.addAll(restored)
+                    songAdapter.notifyDataSetChanged()
+                }
+            }
+            // 榜单上下文：让「下一首/上一首」能正常工作
+            if (sectionId.isNotBlank()) {
+                val sec = SongCatalog.SECTIONS.firstOrNull { it.id == sectionId }
+                if (sec != null) {
+                    currentSection = sec
+                    onlineMode = OnlineMode.SECTION
+                }
+            }
+        }
+
+        // ---- 2) 恢复播放条 ----
         miniTitle.text = title
-        miniArtist.text = if (artist.isNotBlank()) artist else "点击继续播放"
+        val who = artist.ifBlank { "" }
+        miniArtist.text = if (who.isNotBlank()) who else "点击继续播放"
         pendingRestorePos = savedPos
         pendingRestoreTitle = title
         pendingRestoreArtist = artist
 
-        // 关键：把恢复出来的歌设成 currentSong，
-        // 否则按播放键时 service 为 null、currentSong 也为 null，点了没反应。
-        currentSong = SongCatalog.Song(title, artist, savedDur)
-        playing = false
-        miniPlay.setImageResource(R.drawable.ic_play)
+        currentSong = SongCatalog.Song(title, artist, songDur)
+        playing = wasPlaying
+        miniPlay.setImageResource(if (wasPlaying) R.drawable.ic_pause else R.drawable.ic_play)
 
-        // 关键：立刻同步圆点位置，否则它停在默认位置（要等播放开始 ticker 才纠正）
-        if (savedDur > 0 && savedPos > 0) {
-            val pg = (savedPos * 1000 / savedDur).toInt().coerceIn(0, 1000)
+        // ---- 3) 恢复进度与圆点 ----
+        val totalDur = if (savedDur > 0) savedDur else songDur
+        if (totalDur > 0 && savedPos > 0) {
+            val pg = (savedPos * 1000 / totalDur).toInt().coerceIn(0, 1000)
             miniProgress.progress = pg
-            miniProgress.post {
-                syncProgressDot(pg)
-                pendingSeekPos = savedPos      // 点播放时从上次位置继续
+            miniProgress.post { syncProgressDot(pg) }
+            pendingSeekPos = savedPos
+            miniArtist.text = buildString {
+                if (who.isNotBlank()) append(who).append(" · ")
+                append(MusicSource.fmtTime(savedPos)).append(" / ")
+                append(MusicSource.fmtTime(totalDur))
             }
         } else {
             miniProgress.post { syncProgressDot(0) }
         }
+
         songAdapter.notifyDataSetChanged()
+        android.util.Log.i(
+            "MelodyFind",
+            "restore: title=$title idx=$savedIndex pos=$savedPos section=$sectionId list=${songs.size}"
+        )
+
+        // 不自动播放：用户要求「重进后保持上次退出时的暂停状态」，
+        // 点播放再从上次的位置继续。
+        android.util.Log.i("MelodyFind", "restore done (paused), pendingSeek=$pendingSeekPos")
     }
 
 
+
+
+
+    /**
+     * 播放/暂停切换。App 内播放按钮和通知栏播放按钮共用这一份逻辑，
+     * 保证两个入口行为完全一致。
+     */
+    private fun doPlayToggle() {
+        val song = currentSong
+        val local = currentLocal
+        val s = service
+        when {
+            // 服务里已经有这首正在播/暂停：直接切换
+            s != null && s.currentSong != null && song != null &&
+                    s.currentSong?.title == song.title -> s.toggle()
+
+            // 有歌但没有播放器（清后台重启后）：拉起服务并续播
+            song != null -> {
+                PlaybackService.start(this)
+                playSong(song)
+            }
+
+            local != null -> {
+                PlaybackService.start(this)
+                playLocal(local)
+            }
+
+            else -> toast("请先选一首歌")
+        }
+    }
 
     private fun onSongPlayClicked(s: SongCatalog.Song) {
         if (currentSong?.key() == s.key()) { service?.toggle(); return }
@@ -799,25 +1200,30 @@ private fun setHeaderVisible(visible: Boolean) {
         io.execute {
             var stream: MusicSource.Stream? = null
             var note = ""
-            if (getSharedPreferences(PREFS, 0).getBoolean(KEY_HQ, false)) {
-                runCatching {
-                    val cands = MusicSource.searchNetease(song.title, song.artist)
-                    val hit = cands.minByOrNull { Math.abs(it.durationMs - song.durationMs) }
-                        ?.takeIf { song.durationMs <= 0 || Math.abs(it.durationMs - song.durationMs) <= 5000 }
-                    if (hit != null) {
-                        stream = MusicSource.resolveNetease(hit.id)
-                        note = "网易云 320kbps"
-                    }
-                }
-            }
-            if (stream == null) {
+if (stream == null) {
+                // 依次尝试前几个候选：B 站有些视频（课程、被删、地区限制）解析不出音频，
+                // 只试第一个的话这类歌就永远播不了。
+                var lastErr: Exception? = null
                 try {
-                    val best = MusicSource.matchSources(song).first()
-                    stream = MusicSource.resolve(best)
-                    note = "B站 · ${best.title.take(20)}"
+                    val candidates = MusicSource.matchSources(song)
+                    for (cand in candidates.take(5)) {
+                        try {
+                            stream = MusicSource.resolve(cand)
+                            note = "B站 · ${cand.title.take(20)}"
+                            android.util.Log.i("MelodySrc", "resolve ok: ${cand.title}")
+                            break
+                        } catch (e: Exception) {
+                            lastErr = e
+                            android.util.Log.w(
+                                "MelodySrc",
+                                "resolve fail: ${cand.title} -> ${e.message}"
+                            )
+                        }
+                    }
+                    if (stream == null) throw lastErr ?: Exception("所有音源都无法解析")
                 } catch (e: Exception) {
                     main.post {
-                        miniArtist.text = "没找到音源：${e.message}"
+                        miniArtist.text = "${song.artist} · 没找到音源"
                         miniPlay.setImageResource(R.drawable.ic_play)
                     }
                     return@execute
@@ -826,15 +1232,34 @@ private fun setHeaderVisible(visible: Boolean) {
             val st = stream!!
             main.post {
                 miniArtist.text = "${song.artist} · $note"
-                service?.play(st, song, song.title, song.artist)
-                // 清后台重启后点播放：从上次的位置继续
+                // 续播位置：交给 Service 在 onPrepared 里处理，
+                // 避免"先播 0 秒再跳到原位置"的进度闪烁
                 val resume = pendingSeekPos
+                pendingSeekPos = 0L
+                service?.play(st, song, song.title, song.artist, resume)
+
                 if (resume > 0) {
-                    pendingSeekPos = 0L
+                    progressLocked = true
                     // 等 MediaPlayer 准备好再 seek
+                    // 等 MediaPlayer prepared 后再 seek，分两次重试提高成功率
                     main.postDelayed({
                         runCatching { service?.seekTo(resume) }
-                    }, 1200)
+                    }, 900)
+                    main.postDelayed({
+                        val cur = service?.position() ?: 0L
+                        // 如果没 seek 成功（位置还接近 0），再试一次
+                        if (cur < 2000 && resume > 3000) {
+                            runCatching { service?.seekTo(resume) }
+                        }
+                        // 解锁进度条，此后正常跟随播放位置
+                        progressLocked = false
+                        val d = service?.duration() ?: 0L
+                        if (d > 0) {
+                            val pg = (resume * 1000 / d).toInt().coerceIn(0, 1000)
+                            miniProgress.progress = pg
+                            syncProgressDot(pg)
+                        }
+                    }, 2600)
                 }
             }
         }
@@ -879,29 +1304,7 @@ private fun setHeaderVisible(visible: Boolean) {
     }
 
     private fun bindMiniBar() {
-        miniPlay.setOnClickListener {
-            val song = currentSong
-            val local = currentLocal
-            val s = service
-            when {
-                // 正在播放/暂停中：直接切换
-                s != null && s.currentSong != null && song != null
-                        && s.currentSong?.title == song.title -> s.toggle()
-
-                // 有恢复出来的歌，但服务还没起来：先把服务拉起来再播
-                song != null -> {
-                    PlaybackService.start(this)
-                    playSong(song)
-                }
-
-                local != null -> {
-                    PlaybackService.start(this)
-                    playLocal(local)
-                }
-
-                else -> toast("请先选一首歌")
-            }
-        }
+        miniPlay.setOnClickListener { doPlayToggle() }
         findViewById<View>(R.id.miniNext).setOnClickListener { playNextInList() }
         findViewById<View>(R.id.miniPrev).setOnClickListener { playPrevInList() }
         listOf<Int>(R.id.miniTitle, R.id.miniArtist).forEach { id ->
@@ -944,7 +1347,7 @@ private fun setHeaderVisible(visible: Boolean) {
                     if (s != null) {
                         val pos = s.position()
                         val dur = s.duration()
-                        if (dur > 0) {
+                        if (dur > 0 && !progressLocked) {
                             if (!barDragging) {
                     val pg = (pos * 1000 / dur).toInt().coerceIn(0, 1000)
                     miniProgress.progress = pg
@@ -1177,12 +1580,6 @@ private fun setHeaderVisible(visible: Boolean) {
 
     private fun bindSettings() {
         findViewById<View>(R.id.btnPickFolder).setOnClickListener { pickFolder() }
-        findViewById<CheckBox>(R.id.chkHQ).apply {
-            isChecked = getSharedPreferences(PREFS, 0).getBoolean(KEY_HQ, false)
-            setOnCheckedChangeListener { _, v ->
-                getSharedPreferences(PREFS, 0).edit().putBoolean(KEY_HQ, v).apply()
-            }
-        }
     }
 
     private fun restoreFolder() {
@@ -1293,19 +1690,67 @@ private fun setHeaderVisible(visible: Boolean) {
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent?.getBooleanExtra(EXTRA_PLAY_FROM_NOTIFICATION, false) == true) {
+            // 与 App 内播放按钮完全相同的动作
+            doPlayToggle()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
-        // App 回到前台：隐藏通知栏控制器
+        // App 在前台时保持屏幕常亮
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // App 回到前台：隐藏通知栏控制器。
+        // 绑定是异步的，这里 service 可能还是 null，
+        // 所以同时通知「全局单例」和「本地引用」，并在稍后再试一次。
+        PlaybackService.instance?.hideControlNotification()
         service?.hideControlNotification()
-        // 重新同步一次播放状态（可能刚在通知栏里切换过）
+        main.postDelayed({
+            PlaybackService.instance?.hideControlNotification()
+            service?.hideControlNotification()
+        }, 300)
         restoreFromService()
+    }
+
+    /** App 是否真的可见（onStart~onStop 之间） */
+    private var activityVisible = false
+
+    override fun onStart() {
+        super.onStart()
+        activityVisible = true
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // 退到后台时恢复系统息屏行为
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     override fun onStop() {
         super.onStop()
+        activityVisible = false
         persistPlaybackState()
-        // App 退到后台：显示通知栏控制器
-        service?.showControlNotification()
+        // App 退到后台（按 Home / 切换应用 / 锁屏）：显示通知栏控制器。
+        // 用单例兜底，并在下一帧再补一次 —— 按 Home 时 onStop 可能早于
+        // Service 回调完成，立即调用会落空。
+        val svc = service ?: PlaybackService.instance
+        svc?.showControlNotification()
+        main.postDelayed({
+            if (!activityVisible) {
+                (service ?: PlaybackService.instance)?.showControlNotification()
+            }
+        }, 200)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            // 回到 App（包括从桌面切回）：隐藏控制器
+            (service ?: PlaybackService.instance)?.hideControlNotification()
+        }
     }
 
     override fun onDestroy() {
