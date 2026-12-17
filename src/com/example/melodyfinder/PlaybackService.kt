@@ -30,6 +30,8 @@ class PlaybackService : Service() {
         const val CHANNEL_ID = "melody_playback"
         const val NOTIF_ID = 1001
         const val ACTION_TOGGLE = "com.example.melodyfinder.TOGGLE"
+        /** 缓存保留天数：超过这么多天没播放就自动删除 */
+        const val CACHE_KEEP_DAYS = 7
         const val ACTION_NEXT = "com.example.melodyfinder.NEXT"
         const val ACTION_PREV = "com.example.melodyfinder.PREV"
         const val ACTION_CLOSE = "com.example.melodyfinder.CLOSE"
@@ -69,8 +71,16 @@ class PlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // 必须在 5 秒内调用，否则 ANR
+        // 必须在 5 秒内调用，否则 ANR。
+        // 但如果 App 正在前台（appVisible=true），不应把控制器显示出来：
+        // 用 startForeground 挂一条低优先级的空状态，随后立刻 stopForeground 移除。
         startForeground(NOTIF_ID, buildNotification("准备播放"))
+        if (appVisible) {
+            runCatching {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        }
 
         when (intent?.action) {
             ACTION_TOGGLE -> runCatching { toggle() }
@@ -104,6 +114,10 @@ class PlaybackService : Service() {
     @Volatile
     var appVisible = false
 
+    /** 当前通知栏里是否真的显示了控制器（用于判断要不要刷新） */
+    @Volatile
+    private var hasShownNotification = false
+
     /** 用 App 图标作为通知封面 */
     private fun iconBitmap(): android.graphics.Bitmap? = try {
         val d = android.graphics.drawable.Icon.createWithResource(
@@ -135,7 +149,17 @@ class PlaybackService : Service() {
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val song = currentSong
+        // 当前没播放时，回落到上次保存的状态，
+        // 这样清后台重启后通知栏仍显示上次那首歌，而不是「未在播放」。
+        var song = currentSong
+        if (song == null) {
+            val sp = getSharedPreferences("melodyfinder_state", MODE_PRIVATE)
+            val t = sp.getString("title", null)
+            val a = sp.getString("artist", "")
+            if (!t.isNullOrBlank()) {
+                song = SongCatalog.Song(t, a ?: "", sp.getLong("songDur", 0L))
+            }
+        }
         val isPlayingNow = try { mp?.isPlaying() == true } catch (_: Exception) { false }
 
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -146,8 +170,11 @@ class PlaybackService : Service() {
         }
 
         builder.setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(song?.title ?: "MelodyFinder")
-            .setContentText(song?.let { it.artist } ?: text)
+            .setContentTitle(song?.title ?: "未在播放")
+            .setContentText(
+                song?.let { if (isPlayingNow) it.artist else "${it.artist} · 已暂停" }
+                    ?: "打开 MelodyFinder 选一首歌"
+            )
             .setContentIntent(open)
             .setOngoing(false)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
@@ -202,68 +229,153 @@ class PlaybackService : Service() {
     }
 
     fun refreshNotification() {
-        if (appVisible) return
+        // 只在「当前确实有条目在显示」时更新，避免 App 在前台又冒出通知
+        if (appVisible && !hasShownNotification) return
         runCatching {
             val nm = getSystemService(NotificationManager::class.java)
             nm.notify(NOTIF_ID, buildNotification("正在播放"))
+            hasShownNotification = true
         }
     }
 
-    /** App 进入前台：隐藏通知控制器 */
+    /**
+     * App 进入前台：隐藏通知控制器。
+     *
+     * 注意：Service 是前台服务（调用过 startForeground），
+     * 前台服务的通知**不能用 NotificationManager.cancel 取消**，
+     * 必须 stopForeground(true) 才会真正移除。
+     */
     fun hideControlNotification() {
         appVisible = true
+        hasShownNotification = false
+        runCatching {
+            // true = 同时移除通知
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
         runCatching {
             val nm = getSystemService(NotificationManager::class.java)
             nm.cancel(NOTIF_ID)
         }
     }
 
-    /** App 退到后台：显示通知控制器 */
+    /**
+     * App 退到后台：显示通知控制器。
+     * 重新进入前台服务状态，让通知常驻且不被系统回收。
+     */
     fun showControlNotification() {
         appVisible = false
-        if (currentSong == null && mp == null) return
-        refreshNotification()
+        // 无论有没有在播，都显示控制器：
+        // 用户可能刚打开 App 就按 Home 出去了，这时也希望能从通知栏继续操作。
+        // 没在播时标题显示「未在播放」，按钮点击会被 toggle()/onNext 自行忽略。
+        runCatching {
+            val n = buildNotification("已暂停")
+            startForeground(NOTIF_ID, n)
+            hasShownNotification = true
+        }
     }
 
     private fun notifyState(text: String) {
+        // App 在前台且有控制器显示时才更新，否则一律不显示
+        if (appVisible && !hasShownNotification) return
         try {
             val nm = getSystemService(NotificationManager::class.java)
             nm.notify(NOTIF_ID, buildNotification(text))
+            hasShownNotification = true
         } catch (_: Exception) {
         }
     }
 
     /** 预取到应用私有缓存。每个播放代际用独立目录，避免互相覆盖。 */
+    /**
+     * 歌曲缓存（按「歌名+歌手」持久保存）。
+     *
+     * 之前每播一首都会把整个缓存目录清空，等于没有缓存，每次重进都要重新下载。
+     * 现在改为：
+     *  - 每首歌一个文件，命中就直接播，不再下载
+     *  - 每次播放都更新「最后访问时间」
+     *  - 超过 CACHE_KEEP_DAYS 天没播放过的自动删除
+     */
     private fun prepareCacheFile(stream: MusicSource.Stream, title: String): java.io.File {
-        val base = java.io.File(cacheDir, "stream")
+        val base = java.io.File(cacheDir, "songcache")
         if (!base.exists()) base.mkdirs()
-        base.listFiles()?.forEach { old -> runCatching { old.deleteRecursively() } }
-        val dir = java.io.File(base, System.nanoTime().toString())
-        dir.mkdirs()
-        val safeName = title.replace(Regex("[^\\p{L}\\p{N}]"), "_").take(40).ifBlank { "track" }
+
         val url = stream.url
-        // 本地音乐：content:// 或 file:// 不能用 OkHttp，走 ContentResolver / 文件复制
-        if (url.startsWith("content://") || url.startsWith("file://")) {
-            val ext = url.substringAfterLast('.', "mp3").take(4)
-            val f = java.io.File(dir, "$safeName.$ext")
+        val isLocal = url.startsWith("content://") || url.startsWith("file://")
+        val ext = if (isLocal) url.substringAfterLast('.', "mp3").take(4) else "m4a"
+        val key = cacheKey(title, stream)
+        val cached = java.io.File(base, "$key.$ext")
+
+        // 命中缓存：更新访问时间直接返回
+        if (cached.exists() && cached.length() > 64 * 1024) {
+            cached.setLastModified(System.currentTimeMillis())
+            android.util.Log.i("MelodyFind", "cache HIT: $title (${cached.length()}B)")
+            return cached
+        }
+
+        val tmp = java.io.File(base, "$key.tmp")
+        runCatching { tmp.delete() }
+
+        if (isLocal) {
             val src = android.net.Uri.parse(url)
             contentResolver.openInputStream(src).use { ins ->
                 if (ins == null) throw java.io.IOException("无法读取本地文件")
-                f.outputStream().use { os -> ins.copyTo(os) }
+                tmp.outputStream().use { os -> ins.copyTo(os) }
             }
-            android.util.Log.i("MelodyFind", "local ${f.length()} bytes -> ${f.name}")
-            if (f.length() < 1024) throw java.io.IOException("本地文件为空")
-            return f
+            if (tmp.length() < 1024) throw java.io.IOException("本地文件为空")
+        } else {
+            MusicSource.downloadTo(stream, tmp)
         }
-        val f = java.io.File(dir, "$safeName.m4a")
-        MusicSource.downloadTo(stream, f)
-        android.util.Log.i("MelodyFind", "cached ${f.length()} bytes -> ${f.absolutePath}")
-        return f
+
+        if (tmp.length() < 64 * 1024) {
+            runCatching { tmp.delete() }
+            throw java.io.IOException("下载内容过小")
+        }
+        runCatching { if (cached.exists()) cached.delete() }
+        if (!tmp.renameTo(cached)) {
+            // rename 失败就复制
+            tmp.copyTo(cached, overwrite = true)
+            runCatching { tmp.delete() }
+        }
+        cached.setLastModified(System.currentTimeMillis())
+        android.util.Log.i("MelodyFind", "cache MISS -> saved: $title (${cached.length()}B)")
+
+        // 顺手清理过期缓存（不阻塞播放）
+        runCatching { cleanOldCache(base) }
+        return cached
+    }
+
+    /** 缓存文件名：标题 + URL 短哈希，避免同名歌曲互相覆盖 */
+    private fun cacheKey(title: String, stream: MusicSource.Stream): String {
+        val safe = title.replace(Regex("[^\\p{L}\\p{N}]"), "_").take(30).ifBlank { "track" }
+        val h = (stream.url.hashCode() and 0x7fffffff).toString(36)
+        return "${safe}_$h"
+    }
+
+    /** 删除超过 7 天没播放过的缓存 */
+    private fun cleanOldCache(base: java.io.File) {
+        val deadline = System.currentTimeMillis() - CACHE_KEEP_DAYS * 24L * 3600 * 1000
+        var removed = 0
+        var freed = 0L
+        base.listFiles()?.forEach { f ->
+            if (f.name.endsWith(".tmp") || f.lastModified() < deadline) {
+                freed += f.length()
+                if (runCatching { f.delete() }.getOrDefault(false)) removed++
+            }
+        }
+        if (removed > 0) {
+            android.util.Log.i(
+                "MelodyFind",
+                "cache cleaned: $removed files, ${freed / 1024 / 1024}MB freed"
+            )
+        }
     }
 
     /** 当前歌曲（供 UI 展示/播放页使用） */
     @Volatile
     var currentSong: SongCatalog.Song? = null
+    /** 已发起播放请求、但可能还没真正 start 的歌 */
+    @Volatile var expectedSong: SongCatalog.Song? = null
     /** 当前播放位置（毫秒） */    fun currentPosition(): Long = position()
 
     // 正在播放/即将播放的实例。全局只允许一个出声。
@@ -288,7 +400,20 @@ class PlaybackService : Service() {
         }
     }
 
-    fun play(stream: MusicSource.Stream, song: SongCatalog.Song, title: String, artist: String) {
+    // 播放请求序号：每点一次 +1，只有序号等于最新值的请求才允许真正播放。
+    // 这样即使两次点击的「音源解析」完成顺序颠倒（网络快慢不同），
+    // 后完成的旧请求也不会覆盖新请求，避免叠音。
+    private val playSeq = java.util.concurrent.atomic.AtomicLong(0)
+
+    fun play(
+        stream: MusicSource.Stream,
+        song: SongCatalog.Song,
+        title: String,
+        artist: String,
+        startAtMs: Long = 0L,
+    ) {
+        val mySeq = playSeq.incrementAndGet()
+
         // 先把上一首（以及任何还在后台准备的）全部销毁，确保同时只有一个能出声
         killAllPlayers()
         currentSong = song
@@ -296,6 +421,10 @@ class PlaybackService : Service() {
         // 这一代播放的唯一令牌：异步回调用它判断自己是否已被后来的点击取代
         val token = Any()
         current = token
+
+        // 还没开始就在准备这份音源之前，就记录「期望播放的歌」，
+        // 供 UI 判断高亮，避免同名歌同时亮起。
+        expectedSong = song
 
         Thread {
             val p = MediaPlayer()
@@ -312,7 +441,7 @@ class PlaybackService : Service() {
             try {
                 p.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK)
                 val cacheFile = prepareCacheFile(stream, title)
-                if (current !== token) {
+                if (mySeq != playSeq.get() || current !== token) {
                     runCatching { p.release() }
                     synchronized(lock) { livePlayers.remove(p) }
                     return@Thread
@@ -321,7 +450,7 @@ class PlaybackService : Service() {
                 p.setDataSource(cacheFile.absolutePath)
                 p.setOnPreparedListener { mp0 ->
                     synchronized(lock) {
-                        if (current !== token) {
+                        if (mySeq != playSeq.get() || current !== token) {
                             runCatching { mp0.reset(); mp0.release() }
                             livePlayers.remove(mp0)
                             return@setOnPreparedListener
@@ -336,6 +465,19 @@ class PlaybackService : Service() {
                                 livePlayers.remove(o)
                             }
                             mp = mp0
+                        }
+                    }
+                    // 最后一道闸：此刻若已有更新的请求，绝不出声
+                    if (mySeq != playSeq.get()) {
+                        runCatching { mp0.reset(); mp0.release() }
+                        synchronized(lock) { livePlayers.remove(mp0) }
+                        return@setOnPreparedListener
+                    }
+                    // 续播：在 start 之前 seek，这样不会出现「先播 0 秒再跳回」的闪烁
+                    if (startAtMs > 0L) {
+                        try {
+                            mp0.seekTo(startAtMs.toInt())
+                        } catch (_: Exception) {
                         }
                     }
                     try {
@@ -369,18 +511,105 @@ class PlaybackService : Service() {
 
     fun isPlaying(): Boolean = try { mp?.isPlaying == true } catch (_: Exception) { false }
 
-    fun position(): Long = try { mp?.currentPosition?.toLong() ?: 0L } catch (_: Exception) { 0L }
+    // ---- 精确位置 ----
+    // MediaPlayer.currentPosition 返回的是「已解码到的位置」，
+    // 它比实际从扬声器听到的声音要超前一个音频缓冲的时长（通常 200~400ms）。
+    // 歌词如果直接用这个值，就会「跑到下一句」而声音还在上一句。
+    // 这里减去一个固定的输出延迟做补偿。
+    @Volatile private var posBaseMs = 0L
+    @Volatile private var posBaseAt = 0L
+    @Volatile private var seekBaseMs = -1L
+    @Volatile private var seekBaseAt = 0L
+
+    /**
+     * 音频输出延迟补偿（毫秒）。
+     * MediaPlayer.currentPosition 反映的是「已解码位置」，
+     * 实际出声要晚 100~250ms。取中间值 150ms 比较稳。
+     * 过大会让歌词整体偏晚。
+     */
+    @Volatile var outputLatencyMs = 150L
+
+    fun position(): Long {
+        val p = mp ?: return 0L
+        return try {
+            val raw = p.currentPosition.toLong()
+            val now = android.os.SystemClock.elapsedRealtime()
+            val playing = p.isPlaying
+
+            if (!playing) {
+                posBaseMs = raw
+                posBaseAt = now
+                seekBaseMs = -1L
+                return (raw - outputLatencyMs).coerceAtLeast(0L)
+            }
+
+            var basePos = posBaseMs
+            var baseAt = posBaseAt
+            if (seekBaseMs >= 0L) {
+                basePos = seekBaseMs
+                baseAt = seekBaseAt
+                if (now - seekBaseAt > 1500) seekBaseMs = -1L
+            }
+
+            val est = basePos + (now - baseAt)
+            val clamped = est.coerceIn(raw, raw + 300)
+
+            if (now - baseAt > 1000) {
+                posBaseMs = raw
+                posBaseAt = now
+            }
+            // 减去音频输出延迟，让时间轴与「听到的声音」对齐
+            (clamped - outputLatencyMs).coerceAtLeast(0L)
+        } catch (_: Exception) {
+            0L
+        }
+    }
+
+    /** 调试用：MP 的原始位置 */
+    fun rawPosition(): Long = try { mp?.currentPosition?.toLong() ?: 0L } catch (_: Exception) { 0L }
 
     fun duration(): Long = try { mp?.duration?.toLong() ?: 0L } catch (_: Exception) { 0L }
 
+    /** 由 MainActivity 注入：没有 MediaPlayer 时用于重新加载并播放 */
+    var onRestartPlayback: (() -> Unit)? = null
+
     fun toggle(): Boolean {
-        val p = mp ?: return false
-        return try {
-            if (p.isPlaying) { p.pause(); onState?.invoke(false, position(), duration()); false }
-            else { p.start(); onState?.invoke(true, position(), duration()); true }
+        val p = mp
+        if (p == null) {
+            // 没有 MediaPlayer（进程重建/尚未准备好）：
+            //   1) Activity 还活着 → 直接回调它，走和 App 内播放按钮一样的逻辑
+            //   2) Activity 没了 → 拉起 App 并请求播放
+            val cb = onRestartPlayback
+            if (cb != null) {
+                cb.invoke()
+                return true
+            }
+            runCatching {
+                val i = Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    putExtra(MainActivity.EXTRA_PLAY_FROM_NOTIFICATION, true)
+                }
+                startActivity(i)
+            }
+            return true
+        }
+        val result = try {
+            if (p.isPlaying) {
+                p.pause()
+                onState?.invoke(false, position(), duration())
+                false
+            } else {
+                p.start()
+                onState?.invoke(true, position(), duration())
+                true
+            }
         } catch (_: Exception) {
             false
         }
+        // 关键：状态变了必须立刻更新通知栏图标，
+        // 否则点了暂停还显示暂停图标，看起来像按钮反了。
+        refreshNotification()
+        return result
     }
 
     /** 完全停止并释放（切歌前/退出时用）。 */
@@ -396,7 +625,14 @@ class PlaybackService : Service() {
     }
 
     fun seekTo(ms: Long) {
-        try { mp?.seekTo(ms.toInt()) } catch (_: Exception) {}
+        try {
+            mp?.seekTo(ms.toInt())
+            // 立即把基准设成目标值，避免 seek 后仍用旧位置外推
+            seekBaseMs = ms
+            seekBaseAt = android.os.SystemClock.elapsedRealtime()
+            posBaseMs = ms
+            posBaseAt = seekBaseAt
+        } catch (_: Exception) {}
     }
 
     private fun stopInternal() {
