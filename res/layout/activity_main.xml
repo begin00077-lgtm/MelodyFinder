@@ -106,22 +106,42 @@
                     android:orientation="horizontal"
                     android:layout_marginTop="4dp">
 
-                    <EditText
-                        android:id="@+id/edtSearch"
+                    <FrameLayout
                         android:layout_width="0dp"
                         android:layout_height="48dp"
-                        android:layout_weight="1"
-                        android:hint="歌名或歌手"
-                        android:textColorHint="#6E7480"
-                        android:textColor="#FFFFFF"
-                        android:textSize="15sp"
-                        android:paddingStart="16dp"
-                        android:paddingEnd="16dp"
-                        android:singleLine="true"
-                        android:imeOptions="actionSearch"
-                        android:background="@drawable/bg_chip"
-                        android:importantForAutofill="no"
-                        android:inputType="text" />
+                        android:layout_weight="1">
+
+                        <EditText
+                            android:id="@+id/edtSearch"
+                            android:layout_width="match_parent"
+                            android:layout_height="48dp"
+                            android:hint="歌名或歌手"
+                            android:textColorHint="#6E7480"
+                            android:textColor="#FFFFFF"
+                            android:textSize="15sp"
+                            android:paddingStart="16dp"
+                            android:paddingEnd="44dp"
+                            android:singleLine="true"
+                            android:imeOptions="actionSearch"
+                            android:background="@drawable/bg_chip"
+                            android:importantForAutofill="no"
+                            android:inputType="text" />
+
+                        <!-- 一键清除 -->
+                        <ImageView
+                            android:id="@+id/btnClearQuery"
+                            android:layout_width="36dp"
+                            android:layout_height="36dp"
+                            android:layout_gravity="end|center_vertical"
+                            android:layout_marginEnd="6dp"
+                            android:background="@drawable/bg_chip"
+                            android:scaleType="center"
+                            android:src="@drawable/ic_delete"
+                            android:padding="9dp"
+                            android:clickable="true"
+                            android:focusable="false"
+                            android:visibility="gone" />
+                    </FrameLayout>
 
                     <TextView
                         android:id="@+id/btnSearch"
@@ -138,6 +158,29 @@
             android:includeFontPadding="false"
                         android:background="@drawable/bg_accent" />
                 </LinearLayout>
+
+                <!-- 搜索历史下拉（点击搜索框时显示） -->
+                <LinearLayout
+                    android:id="@+id/boxSearchHistory"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:background="@drawable/bg_chip"
+                    android:layout_marginTop="6dp"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="4dp"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/btnClearHistory"
+                    android:layout_width="wrap_content"
+                    android:layout_height="32dp"
+                    android:layout_marginTop="4dp"
+                    android:text="清除搜索历史"
+                    android:textSize="12sp"
+                    android:textColor="#8B919C"
+                    android:gravity="center"
+                    android:visibility="gone" />
 
                 <TextView
                     android:id="@+id/tvHomeHint"
@@ -448,19 +491,10 @@
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="歌曲信息取自权威榜单，播放与下载时按「歌名+歌手」自动匹配同名音频。"
+                    android:text="歌曲信息取自权威榜单，播放与下载时按「歌名+歌手」自动匹配同名音频（B 站音源）。"
                     android:textColor="#9AA0AC"
                     android:textSize="12sp"
                     android:layout_marginTop="6dp" />
-
-                <CheckBox
-                    android:id="@+id/chkHQ"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="优先网易云 320kbps（匹配不上自动回退 B 站）"
-                    android:textColor="#E9E9EE"
-                    android:textSize="13sp"
-                    android:layout_marginTop="10dp" />
             </LinearLayout>
         </ScrollView>
     </FrameLayout>
