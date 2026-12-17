@@ -205,4 +205,21 @@ private fun syncProgressDot(progress0to1000: Int) {
 - **Clickable 的子 View 会吞掉父容器的点击事件**：列表项里的图标 `tvDlLabel` 设了 `clickable="true"`，导致外层 `btnDownload` 的 `setOnClickListener` 永远不触发（表现为"下载/删除点不了"）。子 View 应该 `clickable="false"`。
 - **清后台重启后 Service 已被杀死**，`service` 为 null，任何 `service?.toggle()` 都静默失败。按钮逻辑必须有兜底：用持久化的 `currentSong` 重新 `playSong()`。
 - **只恢复 UI 文字不够**，播放状态恢复要同时还原：歌名、歌手、播放状态、进度、圆点位置，并把恢复出的歌设成 `currentSong`（否则按钮拿不到可播的歌）。
+- **`usesCleartextTraffic="false"` 会阻断所有 HTTP 接口**：网易云歌词接口是 `http://m701.music.126.net`，
+  直接抛 `UnknownServiceException: CLEARTEXT communication not permitted`。
+  需要 `res/xml/network_security_config.xml` 只对音乐域名放开：
+  ```xml
+  <domain-config cleartextTrafficPermitted="true">
+      <domain includeSubdomains="true">music.126.net</domain>
+  </domain-config>
+  ```
+- **前台服务的通知不能用 `NotificationManager.cancel()` 取消**，必须 `stopForeground(true)`；
+  且 `onStartCommand` 里的 `startForeground` 会把刚停掉的状态恢复，需要判断 `appVisible`
+- **`MediaPlayer.currentPosition` 比实际出声超前 100~300ms**，用系统时钟外推并减去延迟后更准
+- **`shared_prefs` 用 `run-as` 读不到**（发布版非 debuggable），验证状态只能靠日志
+- **歌曲缓存原来每播一首就清空整个目录**（`listFiles().forEach { deleteRecursively() }`），等于没缓存
+- **列表项里的图标设了 `clickable="true"` 会吞掉父容器点击事件**，导致外层监听不触发
+- **`<TextView>` 当按钮必须 `gravity="center"`**，否则文字贴左上
+- **多选按钮用 `wrap_content` 会被挤压换行**，要定宽定高 + `maxLines=1`
+- **Python 脚本改完代码要确认输出**：有几次脚本写好了但没执行，导致"改了却没生效"
 - `Add-Content` 写中文必须带 `-Encoding UTF8`，否则 936 代码页乱码。
