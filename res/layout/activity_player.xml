@@ -163,6 +163,52 @@
             android:gravity="end" />
     </LinearLayout>
 
+    <!-- 歌词同步微调：酷狗歌词对录音室版，B 站音源常是现场/不同编曲，前奏长度不同会错位 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingStart="18dp"
+        android:paddingEnd="18dp"
+        android:paddingBottom="4dp">
+
+        <TextView
+            android:id="@+id/lyricOffsetMinus"
+            android:layout_width="40dp"
+            android:layout_height="28dp"
+            android:text="−"
+            android:textSize="16sp"
+            android:textColor="#E9E9EE"
+            android:gravity="center"
+            android:background="@drawable/bg_chip"
+            android:clickable="true"
+            android:focusable="false" />
+
+        <TextView
+            android:id="@+id/lyricOffsetLabel"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="歌词同步"
+            android:textSize="12sp"
+            android:textColor="#8B919C"
+            android:gravity="center"
+            android:maxLines="1" />
+
+        <TextView
+            android:id="@+id/lyricOffsetPlus"
+            android:layout_width="40dp"
+            android:layout_height="28dp"
+            android:text="+"
+            android:textSize="16sp"
+            android:textColor="#E9E9EE"
+            android:gravity="center"
+            android:background="@drawable/bg_chip"
+            android:clickable="true"
+            android:focusable="false" />
+    </LinearLayout>
+
     <!-- 控制：四个按钮，统一 10dp 间距 -->
     <LinearLayout
         android:layout_width="match_parent"
