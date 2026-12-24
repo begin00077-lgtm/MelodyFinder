@@ -1,19 +1,27 @@
-﻿# 构建产物
-build/
-*.apk
+# ---- Windows 版（Electron）----
+windows/node_modules/
+windows/dist/
+windows/tmp_userdata/
+windows/data/
+windows/*.log
+windows/*.png
+windows/t_lame_test.mjs
+
+# ---- Android 版 ----
+android/build/
+android/tmp/
+android/*.zip
+android/out/
+
+# ---- 通用 ----
+node_modules/
 dist/
-
-# 但保留发布用的 APK
-!release/
-!release/*.apk
-
-# 调试 / 临时
-analysis/
-tmp/
-*.log
-*.pyc
-__pycache__/
-
-# 系统
+*.appx
+*.msi
 .DS_Store
 Thumbs.db
+*.tmp
+
+# 构建中间产物
+out.zip
+*.apk.idsig
