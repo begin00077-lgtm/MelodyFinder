@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:background="#141619"
+    android:descendantFocusability="afterDescendants">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingStart="18dp"
+        android:paddingEnd="10dp"
+        android:paddingTop="9dp"
+        android:paddingBottom="9dp">
+
+        <CheckBox
+            android:id="@+id/chkSelect"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:visibility="gone"
+            android:buttonTint="#C8F03C"
+            android:clickable="true"
+            android:focusable="false" />
+
+        <TextView
+            android:id="@+id/tvIndex"
+            android:layout_width="26dp"
+            android:layout_height="wrap_content"
+            android:text=""
+            android:textColor="#5C626C"
+            android:textSize="12sp"
+            android:gravity="center" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical"
+            android:layout_marginStart="4dp">
+
+            <TextView
+                android:id="@+id/tvTitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text=""
+                android:textColor="#F1F1F5"
+                android:textSize="15sp"
+                android:maxLines="1"
+                android:ellipsize="end" />
+
+            <TextView
+                android:id="@+id/tvArtist"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text=""
+                android:textColor="#8B919C"
+                android:textSize="12sp"
+                android:layout_marginTop="2dp"
+                android:maxLines="1"
+                android:ellipsize="end" />
+        </LinearLayout>
+
+        <!-- 播放状态指示（纯 TextView，避免系统 Button 默认橙色背景） -->
+        <ImageView
+            android:id="@+id/tvPlayIcon"
+            android:layout_width="44dp"
+            android:layout_height="40dp"
+            android:scaleType="center"
+            android:src="@drawable/ic_play"
+            android:background="@drawable/bg_chip"
+            android:clickable="true"
+            android:focusable="false" />
+
+        <!-- 下载按钮：填充式进度（背景由代码动态设置） -->
+        <FrameLayout
+            android:id="@+id/btnDownload"
+            android:layout_width="52dp"
+            android:layout_height="40dp"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_chip"
+            android:clickable="true"
+            android:focusable="false">
+
+            <!-- 图标不拦截点击，事件交给外层 FrameLayout -->
+            <ImageView
+                android:id="@+id/tvDlLabel"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:scaleType="center"
+                android:src="@drawable/ic_download"
+                android:clickable="false"
+                android:focusable="false" />
+        </FrameLayout>
+    </LinearLayout>
+</LinearLayout>
