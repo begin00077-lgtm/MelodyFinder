@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 下载按钮背景：底色 + 可随进度伸长的已完成部分 -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 底：深色圆角 -->
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#22262B" />
+            <corners android:radius="10dp" />
+            <stroke android:width="1dp" android:color="#30353C" />
+        </shape>
+    </item>
+
+    <!-- 填充层：宽度由代码裁切，颜色逐渐铺满 -->
+    <item android:id="@+id/fillLayer">
+        <clip>
+            <shape android:shape="rectangle">
+                <solid android:color="#C8F03C" />
+                <corners android:radius="10dp" />
+            </shape>
+        </clip>
+    </item>
+</layer-list>
