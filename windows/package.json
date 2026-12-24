@@ -1,0 +1,46 @@
+{
+  "name": "melodyfinder-desktop",
+  "version": "1.0.0",
+  "description": "MelodyFinder Windows 客户端 —— 在线榜单 / 播放 / 歌词 / 下载",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --dev",
+    "dist": "electron-builder --win dir --x64"
+  },
+  "author": "begin00077-lgtm",
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^45.8.2"
+  },
+  "build": {
+    "appId": "com.example.melodyfinder.desktop",
+    "productName": "MelodyFinder",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json",
+      "node_modules/@breezystack/**/*"
+    ],
+    "asarUnpack": [
+      "node_modules/@breezystack/**/*"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.ico"
+    }
+  },
+  "dependencies": {
+    "@breezystack/lamejs": "^1.2.7"
+  }
+}
