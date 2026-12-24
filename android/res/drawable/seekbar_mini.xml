@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  进度条背景：透明。
+  轨道线条由 drawable/seekbar_mini_track.xml 画在 SeekBar 顶部，
+  圆点(thumb)由 seekbar_mini_thumb.xml 提供，垂直居中于 SeekBar。
+-->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#00000000" />
+        </shape>
+    </item>
+</layer-list>
