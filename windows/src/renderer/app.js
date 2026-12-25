@@ -17,6 +17,8 @@ const state = {
   offsetMs: 0,        // 用户手动微调（正数 = 歌词提前）
   autoOffsetMs: 0,    // 自动校准（音源片头）
   calibrated: false,
+  /** 记录哪些歌没有音源，列表里显示 ⚠ */
+  failed: {},
   loadingLyric: false,
   playSeq: 0,
   currentSong: null,
@@ -104,6 +106,7 @@ async function loadChart(sectionId, force) {
     const res = await window.mf.loadChart(sectionId, force);
     state.songs = res.list || [];
     renderSongs();
+    updateAllRowPlayButtons();
     $('listSub').textContent =
       `共 ${state.songs.length} 首` + (res.updateTime ? ` · 更新于 ${res.updateTime}` : '');
     saveState();
@@ -123,11 +126,12 @@ function renderSongs() {
   }
 
   state.songs.forEach((song, i) => {
+    const isCurrent = !!state.currentSong && songKey(state.currentSong) === songKey(song);
+
     const row = document.createElement('div');
     row.className = 'song-row';
-    if (state.currentSong && songKey(state.currentSong) === songKey(song)) {
-      row.classList.add('playing');
-    }
+    row.dataset.index = String(i);
+    if (isCurrent) row.classList.add('playing');
 
     const idx = document.createElement('div');
     idx.className = 'idx';
@@ -147,13 +151,25 @@ function renderSongs() {
     const btns = document.createElement('div');
     btns.className = 'row-btns';
 
+    // 行内按钮 = 播放/暂停切换，和底部播放器完全同步
     const playBtn = document.createElement('button');
-    playBtn.className = 'row-btn';
-    playBtn.title = '播放';
-    playBtn.textContent = '▶';
+    playBtn.className = 'row-btn row-play';
+    playBtn.dataset.index = String(i);
+    // 图标：正在播放 → 暂停；点过但没音源 → ⚠；其余 → 播放
+    const failed = !!(state.failed && state.failed[songKey(song)]);
+    if (isCurrent && state.playing) {
+      playBtn.textContent = '⏸';
+      playBtn.title = '暂停';
+    } else if (failed) {
+      playBtn.textContent = '⚠';
+      playBtn.title = '这首歌在 B 站没有可用音源，可以试试其他版本';
+    } else {
+      playBtn.textContent = '▶';
+      playBtn.title = '播放';
+    }
     playBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      playIndex(i);
+      toggleIndex(i);
     });
 
     const dlBtn = document.createElement('button');
@@ -171,9 +187,127 @@ function renderSongs() {
     row.appendChild(idx);
     row.appendChild(meta);
     row.appendChild(btns);
-    row.addEventListener('dblclick', () => playIndex(i));
+
+    // 单击行 = 选中这首歌（仅在「当前没有播放」时改变底部播放器的歌名）
+    // 正在播放时点别的歌名不会打断当前播放，想换歌要点那首歌的播放按钮
+    row.addEventListener('click', () => {
+      selectSong(i);
+    });
+
+    // 双击行 = 直接播放（和手机端点歌一样）
+    row.addEventListener('dblclick', () => {
+      playIndex(i);
+    });
 
     box.appendChild(row);
+  });
+}
+
+/**
+ * 选中某首歌：只更新底部播放器显示的歌名/歌手，不开始播放。
+ * 这样用户先点歌名确认是哪首，再点播放器按钮就能播它。
+ */
+function selectSong(i) {
+  const song = state.songs[i];
+  if (!song) return;
+
+  // 点的是当前这首 → 不用动
+  if (state.currentSong && songKey(state.currentSong) === songKey(song)) {
+    return;
+  }
+
+  // 关键规则：只要正在播放，点别的歌名不改变播放器显示的歌。
+  // 想换歌必须点那首歌的播放按钮（会切歌并播放）。
+  if (state.playing) {
+    return;
+  }
+
+  state.currentIndex = i;
+  state.currentSong = song;
+
+  $('nowTitle').textContent = song.title;
+  $('nowArtist').textContent = song.artist || '';
+  $('barTitle').textContent = song.title;
+  $('barArtist').textContent = song.artist || '';
+
+  // 重置进度显示（这首歌还没加载）
+  $('curTime').textContent = '0:00';
+  $('totTime').textContent = '0:00';
+  $('progressFill').style.width = '0%';
+  $('progressDot').style.left = '0%';
+
+  // 清掉上一首的歌词，提示等待播放
+  state.lyrics = [];
+  state.activeLyricIdx = -1;
+  state.calibrated = false;
+  state.autoOffsetMs = 0;
+  $('lyricBox').innerHTML = '<div class="loading">点击播放开始</div>';
+  $('lyricSource').textContent = '';
+
+  state.playing = false;
+  updatePlayBtn();
+  renderSongs();
+  updateAllRowPlayButtons();
+  saveState();
+}
+
+/**
+ * 统一入口：点行内按钮或底部播放器按钮都走这里。
+ *   - 点的是当前这首歌 → 切换播放/暂停
+ *   - 点的是别的歌（或还没加载过）→ 加载并播放
+ */
+function toggleIndex(i) {
+  const song = state.songs[i];
+  if (!song) return;
+
+  const sameAsCurrent =
+    state.currentSong && songKey(state.currentSong) === songKey(song);
+  const loaded = sameAsCurrent && audio.src && audio.readyState > 0;
+
+  if (loaded) {
+    // 已加载这首 → 单纯播放/暂停
+    if (audio.paused) {
+      audio.play().then(() => {
+        state.playing = true;
+        updatePlayBtn();
+        updateAllRowPlayButtons();
+      }).catch((e) => toast('播放失败：' + e.message));
+    } else {
+      audio.pause();
+      state.playing = false;
+      updatePlayBtn();
+      updateAllRowPlayButtons();
+    }
+    return;
+  }
+
+  // 这首歌还没加载（或换了歌）→ 加载并播放
+  playIndex(i);
+}
+
+/**
+ * 同步所有列表行的播放按钮图标：
+ * 只有「当前歌 + 正在播放」那一行显示暂停，其余都是播放。
+ */
+function updateAllRowPlayButtons() {
+  const box = $('songList');
+  if (!box) return;
+  box.querySelectorAll('.row-play').forEach((btn) => {
+    const i = Number(btn.dataset.index);
+    const song = state.songs[i];
+    const isCurrent =
+      song && state.currentSong && songKey(state.currentSong) === songKey(song);
+    const failed = !!(song && state.failed && state.failed[songKey(song)]);
+    if (isCurrent && state.playing) {
+      btn.textContent = '⏸';
+      btn.title = '暂停';
+    } else if (failed) {
+      btn.textContent = '⚠';
+      btn.title = '这首歌没有可用音源';
+    } else {
+      btn.textContent = '▶';
+      btn.title = '播放';
+    }
   });
 }
 
@@ -186,6 +320,14 @@ async function playIndex(i) {
   state.currentIndex = i;
   state.currentSong = song;
 
+  // 切歌前先暂停旧音频（不清 src —— 清了会导致后续赋值前的窗口期里 audio 是空源，
+  // 有些情况下 play() 会一直挂住，表现就是"点了播放但不出声"）。
+  // 真正的旧源替换发生在下面 audio.src = srcUrl。
+  try {
+    if (!audio.paused) audio.pause();
+  } catch (_) {}
+
+  // 每次切歌都重置一次显示，避免上一首的「音源不可用」之类状态残留
   $('nowTitle').textContent = song.title;
   $('nowArtist').textContent = song.artist || '';
   $('barTitle').textContent = song.title;
@@ -196,10 +338,16 @@ async function playIndex(i) {
   state.activeLyricIdx = -1;
   state.calibrated = false;
   state.autoOffsetMs = 0;
+  // 切歌时先当作「未播放」，等真正 playing 事件来了再点亮
+  state.playing = false;
+  updatePlayBtn();
   renderSongs();
 
   // 先取歌词（并行），再解析音源
   const lyricPromise = window.mf.lyrics(song).catch(() => ({ lines: [] }));
+
+  // 解析音源可能要 1~3 秒，先给个提示
+  $('nowArtist').textContent = (song.artist ? song.artist + ' · ' : '') + '加载中…';
 
   try {
     const res = await window.mf.resolve(song);
@@ -211,11 +359,21 @@ async function playIndex(i) {
       `&r=${encodeURIComponent(stream.referer || '')}`;
 
     audio.src = srcUrl;
+    // 注意：load() 会异步触发一次 pause 事件，上面已经做了防护
     audio.load();
+    // 音源解析成功 → 恢复歌手显示（可能被上一首的「音源不可用」污染过）
+    $('nowArtist').textContent = song.artist || '';
+    $('barArtist').textContent = song.artist || '';
     try {
       await audio.play();
+      // 确认还是当前这首的请求（用户可能又切了歌）
+      if (seq !== state.playSeq) return;
       state.playing = true;
+      // 成功了就清掉之前的失败标记
+      if (state.failed) delete state.failed[songKey(song)];
       updatePlayBtn();
+      updateAllRowPlayButtons();
+      renderSongs(); // 让高亮行也同步到最新
     } catch (err) {
       console.error('play error', err);
       toast('播放失败：' + (err.message || err));
@@ -223,7 +381,31 @@ async function playIndex(i) {
   } catch (e) {
     if (seq !== state.playSeq) return;
     toast('找不到音源：' + (e.message || e));
-    $('nowArtist').textContent = '音源不可用';
+    // 解析失败：这时候才真正清掉旧音频，避免"界面说不可用但耳朵里还在响"
+    try {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    } catch (_) {}
+    // 明确标记失败：歌名保留，副标题写清状态
+    $('nowArtist').textContent = (song.artist ? song.artist + ' · ' : '') + '音源不可用';
+    $('barArtist').textContent = (song.artist ? song.artist + ' · ' : '') + '音源不可用';
+    $('lyricBox').innerHTML =
+      '<div class="loading">这首歌在 B 站没有找到可用音源<br>可以试试列表里其他版本的歌曲</div>';
+    $('lyricSource').textContent = '';
+    $('curTime').textContent = '0:00';
+    $('totTime').textContent = '0:00';
+    $('progressFill').style.width = '0%';
+    $('progressDot').style.left = '0%';
+    state.lyrics = [];
+    state.playing = false;
+    // 标记这首歌不可用，列表里显示成 ⚠，用户一眼知道点不了
+    state.failed = state.failed || {};
+    state.failed[songKey(song)] = true;
+    updatePlayBtn();
+    renderSongs();
+    saveState();
+    return; // 失败就不再处理歌词
   }
 
   // 处理歌词
@@ -336,20 +518,37 @@ function updatePlayBtn() {
 }
 
 function togglePlay() {
+  // 没有选中的歌 → 播列表第一首
   if (!state.currentSong) {
     if (state.songs.length > 0) playIndex(0);
     else toast('请先选择一个榜单');
     return;
   }
-  if (audio.paused) {
-    audio.play().then(() => {
-      state.playing = true;
+
+  // 当前歌已经加载好 → 直接切播放/暂停
+  const loaded = audio.src && audio.readyState > 0;
+  if (loaded) {
+    if (audio.paused) {
+      audio.play().then(() => {
+        state.playing = true;
+        updatePlayBtn();
+        updateAllRowPlayButtons();
+      }).catch((e) => toast('播放失败：' + e.message));
+    } else {
+      audio.pause();
+      state.playing = false;
       updatePlayBtn();
-    }).catch((e) => toast('播放失败：' + e.message));
-  } else {
-    audio.pause();
-    state.playing = false;
-    updatePlayBtn();
+      updateAllRowPlayButtons();
+    }
+    return;
+  }
+
+  // 只选中了歌但还没加载（单击列表行选中后点播放器按钮）→ 加载并播放
+  const idx = state.currentIndex;
+  if (idx >= 0 && state.songs[idx]) {
+    playIndex(idx);
+  } else if (state.songs.length > 0) {
+    playIndex(0);
   }
 }
 
@@ -399,6 +598,21 @@ function startProgressLoop() {
   cancelAnimationFrame(lyricRaf);
   requestAnimationFrame(updateProgress);
 }
+
+/**
+ * UI 状态自愈：如果音频实际在播但按钮显示暂停（或反之），每 500ms 纠正一次。
+ * load()/切歌/网络抖动都可能让事件丢一两次，这里兜底。
+ */
+setInterval(() => {
+  if (!audio.src) return;
+  if (audio.readyState === 0) return; // 还在加载，跳过
+  const reallyPlaying = !audio.paused && audio.currentTime > 0;
+  if (reallyPlaying !== state.playing) {
+    state.playing = reallyPlaying;
+    updatePlayBtn();
+    updateAllRowPlayButtons();
+  }
+}, 500);
 
 function seekToClientX(clientX) {
   const track = $('progressTrack');
@@ -489,16 +703,26 @@ function bindEvents() {
   audio.addEventListener('play', () => {
     state.playing = true;
     updatePlayBtn();
+    updateAllRowPlayButtons();
     startProgressLoop();
   });
   audio.addEventListener('pause', () => {
+    // 关键：audio.load() 切歌时会先触发一次 pause 事件，
+    // 那一瞬间音频其实还没开始播，不能把它当成"用户暂停"，
+    // 否则刚点亮的状态会被立刻覆盖掉。
+    // 只有真正处于暂停（paused=true 且已有媒体）才更新 UI。
+    if (!audio.paused) return;
+    // readyState 0 = 正在加载新源，此时的状态不可信
+    if (audio.readyState === 0 && audio.src) return;
     state.playing = false;
     updatePlayBtn();
+    updateAllRowPlayButtons();
     saveState();
   });
   audio.addEventListener('ended', () => {
     state.playing = false;
     updatePlayBtn();
+    updateAllRowPlayButtons();
     // 自动下一首（受设置开关控制）
     if (!settings.autoNext) {
       toast('播放结束');
