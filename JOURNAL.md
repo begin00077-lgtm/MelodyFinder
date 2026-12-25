@@ -68,3 +68,4 @@
 - [2026-12-24 21:07] #101 任务：按计划开工 Windows 客户端（Electron + 绿色免安装版） ｜ 状态：进行中
 - [2026-12-24 21:45] #100 成果：Windows 客户端完成首版并打包成功 —— Electron 45.8.2 + Node 22；后端 15 项测试全通过；音源匹配率 95%；界面三栏（榜单/列表/歌词）+ 播放栏全部工作；已生成 dist\MelodyFinder-1.0.0-portable.exe
 - [2026-12-24 21:45] #100 踩坑：①B站 /search/type 接口连续请求会 412 封禁，必须改用 /search/all/v2 ②B站音频是 MP4 容器 AAC，<audio> 必须强制 content-type: audio/mp4 ③环境里有 ELECTRON_RUN_AS_NODE=1（AI工具设的），会让 electron.exe 退化成纯 Node 不开窗口 ④PrintWindow 抓不到 Chromium 硬件合成层，验证界面要用 CDP Page.captureScreenshot
+- [2026-12-25 21:22] #106 任务：Windows 版列表播放按钮与播放器同步 ｜ 状态：进行中
